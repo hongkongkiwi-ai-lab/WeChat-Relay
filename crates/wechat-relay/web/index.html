@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WeChat Desktop Clone — Local Relay</title>
+<style>
+  :root {
+    --rail-bg: #2e2e2e;
+    --sidebar-bg: #e7e6e5;
+    --sidebar-hover: #dcdbd9;
+    --sidebar-active: #c8c7c5;
+    --chat-bg: #f5f5f5;
+    --header-bg: #f5f5f5;
+    --border: #dcdcdc;
+    --text-primary: #191919;
+    --text-secondary: #7f7f7f;
+    --self-bubble: #95ec69;
+    --other-bubble: #ffffff;
+    --accent: #07c160;
+    --badge-red: #fa5151;
+    --composer-bg: #f5f5f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --rail-bg: #1c1c1c;
+      --sidebar-bg: #242424;
+      --sidebar-hover: #2d2d2d;
+      --sidebar-active: #383838;
+      --chat-bg: #191919;
+      --header-bg: #1e1e1e;
+      --border: #2e2e2e;
+      --text-primary: #e8e8e8;
+      --text-secondary: #8c8c8c;
+      --self-bubble: #2b8a4e;
+      --other-bubble: #2c2c2c;
+      --accent: #07c160;
+      --badge-red: #fa5151;
+      --composer-bg: #191919;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    background: var(--chat-bg);
+    color: var(--text-primary);
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    user-select: none;
+  }
+  /* Left Navigation Rail */
+  .rail {
+    width: 60px;
+    background: var(--rail-bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px 0;
+    gap: 18px;
+    flex-shrink: 0;
+  }
+  .avatar-self {
+    width: 36px; height: 36px; border-radius: 6px;
+    background: var(--accent);
+    color: #fff; font-weight: 700; font-size: 16px;
+    display: flex; align-items: center; justify-content: center;
+    margin-bottom: 10px;
+  }
+  .rail-btn {
+    width: 38px; height: 38px; border-radius: 8px; border: none;
+    background: transparent; color: #9c9c9c; font-size: 18px;
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+    position: relative;
+  }
+  .rail-btn.active, .rail-btn:hover { color: var(--accent); background: rgba(255,255,255,0.06); }
+  .rail-spacer { flex: 1; }
+  .status-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #888; margin-bottom: 4px;
+  }
+  .status-dot.connected { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+
+  /* Sidebar */
+  .sidebar {
+    width: 280px;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .search-bar {
+    padding: 12px 10px;
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .search-bar input {
+    flex: 1;
+    padding: 6px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--chat-bg);
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+  }
+  .search-bar button {
+    width: 28px; height: 28px; border-radius: 5px;
+    border: 1px solid var(--border); background: var(--chat-bg);
+    color: var(--text-primary); cursor: pointer; font-size: 14px;
+  }
+  .chat-list {
+    flex: 1;
+    overflow-y: auto;
+  }
+  .chat-row {
+    display: flex;
+    align-items: center;
+    padding: 11px 12px;
+    gap: 10px;
+    cursor: pointer;
+    position: relative;
+  }
+  .chat-row:hover { background: var(--sidebar-hover); }
+  .chat-row.active { background: var(--sidebar-active); }
+  .chat-avatar {
+    width: 40px; height: 40px; border-radius: 6px;
+    background: #4b7bec; color: #fff; font-weight: 600; font-size: 15px;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0; position: relative;
+  }
+  .unread-badge {
+    position: absolute; top: -5px; right: -5px;
+    background: var(--badge-red); color: #fff;
+    font-size: 11px; font-weight: 600; min-width: 17px; height: 17px;
+    border-radius: 9px; padding: 0 4px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .chat-meta { flex: 1; min-width: 0; }
+  .chat-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 3px; }
+  .chat-name { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat-time { font-size: 11px; color: var(--text-secondary); flex-shrink: 0; margin-left: 6px; }
+  .chat-preview { font-size: 12px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mention-tag { color: var(--badge-red); font-weight: 600; margin-right: 4px; }
+
+  /* Main Chat Pane */
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--chat-bg);
+  }
+  .chat-header {
+    height: 54px;
+    padding: 0 20px;
+    background: var(--header-bg);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .header-title { font-size: 16px; font-weight: 600; }
+  .header-actions { display: flex; gap: 8px; align-items: center; }
+  .header-btn {
+    padding: 5px 10px; border-radius: 5px; border: 1px solid var(--border);
+    background: transparent; color: var(--text-primary); font-size: 12px; cursor: pointer;
+  }
+  .header-btn:hover { background: var(--sidebar-hover); }
+
+  .messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    user-select: text;
+  }
+  .msg-row { display: flex; flex-direction: column; max-width: 72%; }
+  .msg-row.self { align-self: flex-end; align-items: flex-end; }
+  .msg-row.other { align-self: flex-start; align-items: flex-start; }
+  .msg-row.system { align-self: center; max-width: 90%; }
+  .system-pill {
+    font-size: 11px; color: var(--text-secondary);
+    background: rgba(128,128,128,0.14); padding: 3px 10px; border-radius: 10px;
+  }
+  .bubble {
+    padding: 9px 13px; border-radius: 6px; font-size: 14px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word;
+    box-shadow: 0 1px 1px rgba(0,0,0,0.06);
+  }
+  .msg-row.self .bubble { background: var(--self-bubble); color: #111; }
+  @media (prefers-color-scheme: dark) {
+    .msg-row.self .bubble { color: #f2f2f2; }
+  }
+  .msg-row.other .bubble { background: var(--other-bubble); }
+  .bubble-meta { font-size: 11px; color: var(--text-secondary); margin-bottom: 3px; }
+
+  /* Composer */
+  .composer {
+    height: 150px;
+    border-top: 1px solid var(--border);
+    background: var(--composer-bg);
+    display: flex;
+    flex-direction: column;
+    padding: 8px 16px 12px;
+  }
+  .composer-toolbar {
+    display: flex; gap: 10px; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--text-secondary);
+  }
+  .composer textarea {
+    flex: 1; border: none; resize: none; background: transparent;
+    color: var(--text-primary); font-family: inherit; font-size: 14px; outline: none;
+  }
+  .composer-footer {
+    display: flex; justify-content: space-between; align-items: center; margin-top: 6px;
+  }
+  .relay-hint { font-size: 11px; color: var(--text-secondary); }
+  .send-btn {
+    padding: 6px 20px; border-radius: 5px; border: none;
+    background: var(--accent); color: #fff; font-size: 13px; font-weight: 500;
+    cursor: pointer;
+  }
+  .send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .empty-state {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: var(--text-secondary); gap: 8px;
+  }
+</style>
+</head>
+<body>
+  <nav class="rail">
+    <div class="avatar-self" title="WeChat Relay Client">W</div>
+    <button class="rail-btn active" id="tab-chats" title="Chats">💬</button>
+    <button class="rail-btn" id="tab-contacts" title="Contacts">👥</button>
+    <button class="rail-btn" id="tab-moments" title="Moments">🌐</button>
+    <button class="rail-btn" id="tab-favorites" title="Favorites">⭐</button>
+    <div class="rail-spacer"></div>
+    <div class="status-dot" id="ws-dot" title="Relay Connection"></div>
+    <button class="rail-btn" id="btn-settings" title="Relay Settings">⚙️</button>
+  </nav>
+
+  <aside class="sidebar">
+    <div class="search-bar">
+      <input id="search-input" type="text" placeholder="Search chats or messages..." />
+      <button id="btn-refresh" title="Refresh chats">↻</button>
+    </div>
+    <div class="chat-list" id="chat-list"></div>
+  </aside>
+
+  <main class="main">
+    <div class="chat-header">
+      <div class="header-title" id="active-chat-title">Select a chat</div>
+      <div class="header-actions">
+        <button class="header-btn" id="btn-load-more">Load Older</button>
+        <button class="header-btn" id="btn-chat-info">Info</button>
+      </div>
+    </div>
+
+    <div class="messages" id="messages">
+      <div class="empty-state">
+        <div style="font-size: 36px;">💬</div>
+        <div>Connected to WeChat Local Relay</div>
+        <div style="font-size: 12px;">Click a chat on the left to load messages</div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <div class="composer-toolbar">
+        <span id="relay-status-text">Connecting to relay...</span>
+      </div>
+      <textarea id="composer-input" placeholder="Type a message (Enter to send, Shift+Enter for newline)..."></textarea>
+      <div class="composer-footer">
+        <span class="relay-hint">2-way WebSocket Relay · Official WeChat Host</span>
+        <button class="send-btn" id="btn-send">Send</button>
+      </div>
+    </div>
+  </main>
+
+<script>
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const relayBase = params.get("relay") || window.location.origin;
+  const token = params.get("token") || localStorage.getItem("wechat_relay_token") || "";
+
+  let ws = null;
+  let pending = new Map();
+  let chats = [];
+  let activeChat = null;
+  let msgOffset = 0;
+
+  const elDot = document.getElementById("ws-dot");
+  const elStatus = document.getElementById("relay-status-text");
+  const elChatList = document.getElementById("chat-list");
+  const elTitle = document.getElementById("active-chat-title");
+  const elMessages = document.getElementById("messages");
+  const elInput = document.getElementById("composer-input");
+  const elSearch = document.getElementById("search-input");
+
+  function wsUrl() {
+    const u = new URL(relayBase);
+    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+    u.pathname = "/ws";
+    if (token) u.searchParams.set("token", token);
+    return u.toString();
+  }
+
+  function connect() {
+    elStatus.textContent = "Connecting to relay...";
+    ws = new WebSocket(wsUrl());
+    ws.onopen = () => {
+      elDot.classList.add("connected");
+      elStatus.textContent = "Connected to WeChat Relay";
+      refreshChats();
+    };
+    ws.onclose = () => {
+      elDot.classList.remove("connected");
+      elStatus.textContent = "Disconnected — reconnecting in 2s...";
+      setTimeout(connect, 2000);
+    };
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.kind === "result" && pending.has(msg.request_id)) {
+        const resolve = pending.get(msg.request_id);
+        pending.delete(msg.request_id);
+        resolve(msg.response);
+      } else if (msg.kind === "event") {
+        handleEvent(msg);
+      }
+    };
+  }
+
+  function invoke(tool, args = {}) {
+    return new Promise((resolve) => {
+      const request_id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
+      pending.set(request_id, resolve);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          kind: "invoke",
+          request_id,
+          command: { tool, args }
+        }));
+      } else {
+        resolve({ ok: false, error: "Relay WebSocket not connected" });
+      }
+    });
+  }
+
+  function handleEvent(ev) {
+    if (ev.type === "connected") {
+      elStatus.textContent = `Connected to ${ev.host_name} (${(ev.instances || []).length} WeChat instance)`;
+    } else if (ev.type === "unread_update") {
+      if (Array.isArray(ev.chats) && ev.chats.length > 0) {
+        chats = ev.chats;
+        renderChats();
+      }
+      if (activeChat && Array.isArray(ev.deltas) && ev.deltas.some(d => d.name === activeChat)) {
+        loadMessages(activeChat, 0);
+      }
+    } else if (ev.type === "message_sent" && ev.chat_name === activeChat) {
+      setTimeout(() => loadMessages(activeChat, 0), 300);
+    }
+  }
+
+  async function refreshChats() {
+    const res = await invoke("list_recent_chats", { limit: 30, unread_only: false });
+    if (res.ok && Array.isArray(res.chats)) {
+      chats = res.chats;
+      renderChats();
+    } else if (!res.ok) {
+      elStatus.textContent = res.error || "Failed to load chats";
+    }
+  }
+
+  function avatarColor(name) {
+    const colors = ["#4b7bec", "#07c160", "#fa8231", "#8854d0", "#eb3b5a", "#20bf6b", "#0fb9b1"];
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
+    return colors[Math.abs(h) % colors.length];
+  }
+
+  function renderChats() {
+    const filter = elSearch.value.trim().toLowerCase();
+    elChatList.innerHTML = "";
+    for (const c of chats) {
+      if (filter && !c.name.toLowerCase().includes(filter) && !(c.preview || "").toLowerCase().includes(filter)) {
+        continue;
+      }
+      const row = document.createElement("div");
+      row.className = "chat-row" + (c.name === activeChat ? " active" : "");
+      row.onclick = () => selectChat(c.name);
+
+      const av = document.createElement("div");
+      av.className = "chat-avatar";
+      av.style.background = avatarColor(c.name);
+      av.textContent = (c.name[0] || "?").toUpperCase();
+      if (c.unread) {
+        const b = document.createElement("div");
+        b.className = "unread-badge";
+        b.textContent = c.unread_count || "1";
+        av.appendChild(b);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "chat-meta";
+      const top = document.createElement("div");
+      top.className = "chat-top";
+      const nameEl = document.createElement("div");
+      nameEl.className = "chat-name";
+      nameEl.textContent = c.name;
+      const timeEl = document.createElement("div");
+      timeEl.className = "chat-time";
+      timeEl.textContent = c.time || "";
+      top.appendChild(nameEl);
+      top.appendChild(timeEl);
+
+      const prev = document.createElement("div");
+      prev.className = "chat-preview";
+      if (c.mentioned_me) {
+        const tag = document.createElement("span");
+        tag.className = "mention-tag";
+        tag.textContent = "[@Me]";
+        prev.appendChild(tag);
+      }
+      prev.appendChild(document.createTextNode(c.preview || ""));
+
+      meta.appendChild(top);
+      meta.appendChild(prev);
+      row.appendChild(av);
+      row.appendChild(meta);
+      elChatList.appendChild(row);
+    }
+  }
+
+  async function selectChat(name) {
+    activeChat = name;
+    msgOffset = 0;
+    elTitle.textContent = name;
+    renderChats();
+    await loadMessages(name, 0);
+  }
+
+  async function loadMessages(name, offset) {
+    elStatus.textContent = `Loading messages for ${name}...`;
+    const res = await invoke("fetch_messages_by_chat", { chat_name: name, limit: 25, offset });
+    if (res.ok && Array.isArray(res.messages)) {
+      elStatus.textContent = `Loaded ${res.messages.length} messages`;
+      renderMessages(res.messages);
+    } else {
+      elStatus.textContent = res.error || "Failed to load messages";
+    }
+  }
+
+  function renderMessages(list) {
+    elMessages.innerHTML = "";
+    for (const m of list) {
+      const row = document.createElement("div");
+      const role = (m.sender || "OTHER").toLowerCase();
+      row.className = "msg-row " + role;
+      if (role === "system") {
+        const pill = document.createElement("div");
+        pill.className = "system-pill";
+        pill.textContent = m.text;
+        row.appendChild(pill);
+      } else {
+        if (m.sender_name || m.time) {
+          const meta = document.createElement("div");
+          meta.className = "bubble-meta";
+          meta.textContent = [m.sender_name, m.time].filter(Boolean).join(" · ");
+          row.appendChild(meta);
+        }
+        const bubble = document.createElement("div");
+        bubble.className = "bubble";
+        bubble.textContent = m.text;
+        row.appendChild(bubble);
+      }
+      elMessages.appendChild(row);
+    }
+    elMessages.scrollTop = elMessages.scrollHeight;
+  }
+
+  async function sendMessage() {
+    const text = elInput.value.trim();
+    if (!text || !activeChat) return;
+    elInput.value = "";
+    elStatus.textContent = `Sending to ${activeChat}...`;
+    const res = await invoke("reply_to_messages_by_chat", {
+      chat_name: activeChat,
+      messages: [text]
+    });
+    if (res.ok) {
+      elStatus.textContent = "Sent";
+      await loadMessages(activeChat, 0);
+    } else {
+      elStatus.textContent = res.error || "Send failed";
+    }
+  }
+
+  document.getElementById("btn-send").onclick = sendMessage;
+  document.getElementById("btn-refresh").onclick = refreshChats;
+  document.getElementById("btn-load-more").onclick = () => {
+    if (!activeChat) return;
+    msgOffset += 20;
+    loadMessages(activeChat, msgOffset);
+  };
+  document.getElementById("btn-chat-info").onclick = async () => {
+    if (!activeChat) return;
+    const res = await invoke("get_chat_info", { chat_name: activeChat });
+    alert(JSON.stringify(res, null, 2));
+  };
+  document.getElementById("btn-settings").onclick = () => {
+    const t = prompt("Enter Relay Bearer Token (leave empty if none):", token);
+    if (t !== null) {
+      localStorage.setItem("wechat_relay_token", t.trim());
+      location.reload();
+    }
+  };
+  elSearch.oninput = renderChats;
+  elInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,772 @@
+use std::collections::HashMap;
+
+use regex::Regex;
+use wechat_protocol::{ChatMessage, ChatSession, MessageSender, Rect, WeChatInstance};
+
+use crate::error::{Result, WeChatError};
+use crate::ffi::{self, NativeWindow, OcrTextBox};
+
+const MAIN_WINDOW_TITLES: &[&str] = &["Weixin", "WeChat", "微信"];
+const EXCLUDED_TITLES: &[&str] = &[
+    "Moments",
+    "朋友圈",
+    "Add Contacts",
+    "添加朋友",
+    "Send Friend Request",
+    "发送添加朋友申请",
+    "Settings",
+    "设置",
+    "Select File",
+    "选择文件",
+    "Search",
+    "Search chat history",
+    "搜索聊天记录",
+    "Chat History",
+    "Group Chat History",
+    "聊天记录",
+    "Favorites",
+    "收藏",
+];
+
+pub fn is_excluded_window_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    EXCLUDED_TITLES
+        .iter()
+        .any(|t| trimmed.eq_ignore_ascii_case(t))
+        || trimmed.contains("Chat History")
+        || trimmed.contains("聊天记录")
+        || trimmed.starts_with("Search ")
+        || trimmed.starts_with("搜索")
+}
+
+/// Discover all running WeChat main windows (supports multi-instance by PID).
+pub fn find_wechat_instances(filter_pid: Option<i32>) -> Vec<WeChatInstance> {
+    let front_pid = ffi::get_frontmost_pid();
+    let windows = ffi::list_wechat_windows(filter_pid);
+
+    // Pick the best main window per PID
+    let mut best_per_pid: HashMap<i32, NativeWindow> = HashMap::new();
+    for w in windows {
+        if w.layer != 0 {
+            continue;
+        }
+        if w.bounds.width < 480.0 || w.bounds.height < 360.0 {
+            continue;
+        }
+        if is_excluded_window_title(&w.title) {
+            continue;
+        }
+        let is_named_main = MAIN_WINDOW_TITLES
+            .iter()
+            .any(|t| w.title.trim().eq_ignore_ascii_case(t));
+        let score = (w.bounds.width * w.bounds.height) as i64
+            + if is_named_main { 10_000_000 } else { 0 }
+            + if w.is_on_screen { 1_000_000 } else { 0 };
+
+        let replace = match best_per_pid.get(&w.pid) {
+            None => true,
+            Some(prev) => {
+                let prev_named = MAIN_WINDOW_TITLES
+                    .iter()
+                    .any(|t| prev.title.trim().eq_ignore_ascii_case(t));
+                let prev_score = (prev.bounds.width * prev.bounds.height) as i64
+                    + if prev_named { 10_000_000 } else { 0 }
+                    + if prev.is_on_screen { 1_000_000 } else { 0 };
+                score > prev_score
+            }
+        };
+        if replace {
+            best_per_pid.insert(w.pid, w);
+        }
+    }
+
+    let mut out: Vec<WeChatInstance> = best_per_pid
+        .into_values()
+        .map(|w| {
+            let title = if w.title.is_empty() {
+                ffi::ax_get_window_title(w.pid, w.window_id)
+                    .unwrap_or_else(|| "WeChat".to_string())
+            } else {
+                w.title
+            };
+            WeChatInstance {
+                pid: w.pid,
+                window_id: w.window_id,
+                title,
+                bounds: w.bounds,
+                is_frontmost: w.pid == front_pid,
+                active_chat: None,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.is_frontmost
+            .cmp(&a.is_frontmost)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    out
+}
+
+pub fn find_main_window(filter_pid: Option<i32>) -> Result<NativeWindow> {
+    let instances = find_wechat_instances(filter_pid);
+    let inst = instances.into_iter().next().ok_or_else(|| {
+        if let Some(target_pid) = filter_pid {
+            WeChatError::new(
+                "instance_not_found",
+                format!("No running WeChat main window found for PID {}.", target_pid),
+            )
+            .with_hint("Call list_wechat_instances to inspect currently running WeChat PIDs.")
+        } else {
+            WeChatError::new(
+                "wechat_not_running",
+                "WeChat main window was not found on this Mac.",
+            )
+            .with_hint("Make sure WeChat for macOS is open and signed in.")
+        }
+    })?;
+
+    Ok(NativeWindow {
+        window_id: inst.window_id,
+        pid: inst.pid,
+        layer: 0,
+        bounds: inst.bounds,
+        is_on_screen: true,
+        title: inst.title,
+        owner_name: "WeChat".to_string(),
+    })
+}
+
+/// Discover all running WeChat instances and enrich each with its active chat title
+/// (when Screen Recording permission is granted).
+pub fn find_wechat_instances_enriched(filter_pid: Option<i32>) -> Vec<WeChatInstance> {
+    let mut instances = find_wechat_instances(filter_pid);
+    if !ffi::is_screen_recording_granted() {
+        return instances;
+    }
+    for inst in &mut instances {
+        let win = NativeWindow {
+            window_id: inst.window_id,
+            pid: inst.pid,
+            layer: 0,
+            bounds: inst.bounds,
+            is_on_screen: true,
+            title: inst.title.clone(),
+            owner_name: "WeChat".to_string(),
+        };
+        if let Ok(snap) = WindowSnapshot::capture(win, false) {
+            let layout = MainWindowLayout::detect(&snap);
+            inst.active_chat = detect_active_chat_title(&snap, &layout);
+        }
+    }
+    instances
+}
+
+/// Captured RGBA image of a WeChat window with logical-point coordinate mapping.
+pub struct WindowSnapshot {
+    pub window: NativeWindow,
+    pub rgba: Vec<u8>,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub scale_x: f64,
+    pub scale_y: f64,
+}
+
+impl WindowSnapshot {
+    pub fn capture(window: NativeWindow, retina: bool) -> Result<Self> {
+        if !ffi::is_screen_recording_granted() {
+            return Err(WeChatError::new(
+                "screen_recording_denied",
+                "macOS Screen Recording permission is not granted.",
+            )
+            .with_hint(
+                "Grant Screen & System Audio Recording permission in System Settings -> Privacy & Security.",
+            ));
+        }
+
+        let (rgba, img_width, img_height) =
+            ffi::capture_window_rgba(window.window_id, retina).ok_or_else(|| {
+                WeChatError::new(
+                    "capture_failed",
+                    format!("Failed to capture WeChat window {}", window.window_id),
+                )
+                .with_hint("Ensure WeChat is not minimized to the Dock and Screen Recording is enabled.")
+            })?;
+
+        let scale_x = if window.bounds.width > 0.0 {
+            (img_width as f64) / window.bounds.width
+        } else {
+            1.0
+        };
+        let scale_y = if window.bounds.height > 0.0 {
+            (img_height as f64) / window.bounds.height
+        } else {
+            1.0
+        };
+
+        Ok(Self {
+            window,
+            rgba,
+            img_width,
+            img_height,
+            scale_x,
+            scale_y,
+        })
+    }
+
+    pub fn logical_width(&self) -> f64 {
+        self.window.bounds.width
+    }
+
+    pub fn logical_height(&self) -> f64 {
+        self.window.bounds.height
+    }
+
+    pub fn to_screen_point(&self, local_x: f64, local_y: f64) -> (f64, f64) {
+        (
+            self.window.bounds.x + local_x,
+            self.window.bounds.y + local_y,
+        )
+    }
+
+    pub fn pixel_at_logical(&self, lx: f64, ly: f64) -> [u8; 4] {
+        let px = ((lx * self.scale_x).round() as i64).clamp(0, (self.img_width as i64) - 1) as u32;
+        let py = ((ly * self.scale_y).round() as i64).clamp(0, (self.img_height as i64) - 1) as u32;
+        let idx = ((py as usize) * (self.img_width as usize) + (px as usize)) * 4;
+        if idx + 4 <= self.rgba.len() {
+            [
+                self.rgba[idx],
+                self.rgba[idx + 1],
+                self.rgba[idx + 2],
+                self.rgba[idx + 3],
+            ]
+        } else {
+            [0, 0, 0, 255]
+        }
+    }
+
+    pub fn is_dark_mode(&self) -> bool {
+        // Sample background in the upper-right chat pane
+        let sample_x = (self.logical_width() * 0.75).min(self.logical_width() - 20.0);
+        let sample_y = 28.0_f64.min(self.logical_height() - 10.0);
+        let [r, g, b, _] = self.pixel_at_logical(sample_x, sample_y);
+        let luma = 0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64);
+        luma < 110.0
+    }
+
+    pub fn crop_rgba_logical(&self, rect: Rect) -> (Vec<u8>, u32, u32) {
+        let x0 = ((rect.x * self.scale_x).floor() as i64).clamp(0, self.img_width as i64) as u32;
+        let y0 = ((rect.y * self.scale_y).floor() as i64).clamp(0, self.img_height as i64) as u32;
+        let x1 = ((rect.right() * self.scale_x).ceil() as i64)
+            .clamp(x0 as i64, self.img_width as i64) as u32;
+        let y1 = ((rect.bottom() * self.scale_y).ceil() as i64)
+            .clamp(y0 as i64, self.img_height as i64) as u32;
+
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+        if cw == 0 || ch == 0 {
+            return (Vec::new(), 0, 0);
+        }
+
+        let mut out = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        let src_stride = (self.img_width as usize) * 4;
+        let dst_stride = (cw as usize) * 4;
+        for row in 0..ch {
+            let src_off = ((y0 + row) as usize) * src_stride + (x0 as usize) * 4;
+            let dst_off = (row as usize) * dst_stride;
+            out[dst_off..dst_off + dst_stride]
+                .copy_from_slice(&self.rgba[src_off..src_off + dst_stride]);
+        }
+        (out, cw, ch)
+    }
+
+    /// Run Apple Vision OCR on a logical sub-rectangle and return boxes in window-local logical coords.
+    pub fn ocr_rect(&self, rect: Rect) -> Vec<OcrTextBox> {
+        let clamped = rect.clamp(self.logical_width(), self.logical_height());
+        let (crop, cw, ch) = self.crop_rgba_logical(clamped);
+        if cw == 0 || ch == 0 {
+            return Vec::new();
+        }
+        let mut boxes = ffi::ocr_rgba(&crop, cw, ch);
+        for b in &mut boxes {
+            b.rect.x = clamped.x + b.rect.x / self.scale_x;
+            b.rect.y = clamped.y + b.rect.y / self.scale_y;
+            b.rect.width /= self.scale_x;
+            b.rect.height /= self.scale_y;
+        }
+        boxes
+    }
+
+    pub fn ocr_full(&self) -> Vec<OcrTextBox> {
+        self.ocr_rect(Rect::new(0.0, 0.0, self.logical_width(), self.logical_height()))
+    }
+}
+
+/// Logical layout regions of the macOS WeChat 4.x main window.
+#[derive(Debug, Clone)]
+pub struct MainWindowLayout {
+    pub rail_rect: Rect,
+    pub sidebar_rect: Rect,
+    pub search_box_rect: Rect,
+    pub chat_list_rect: Rect,
+    pub chat_header_rect: Rect,
+    pub message_area_rect: Rect,
+    pub composer_toolbar_rect: Rect,
+    pub composer_rect: Rect,
+    pub sidebar_right_x: f64,
+}
+
+impl MainWindowLayout {
+    /// Detect layout regions adaptively from the window snapshot.
+    pub fn detect(snap: &WindowSnapshot) -> Self {
+        let w = snap.logical_width();
+        let h = snap.logical_height();
+
+        let rail_w = 60.0_f64.min(w * 0.12);
+        let sidebar_right_x = detect_sidebar_divider(snap, rail_w, w).unwrap_or_else(|| {
+            (rail_w + 260.0).min(w * 0.42)
+        });
+
+        let header_h = 56.0_f64.min(h * 0.12);
+        let composer_h = (h * 0.22).clamp(115.0, 210.0);
+        let toolbar_h = 34.0;
+
+        let rail_rect = Rect::new(0.0, 0.0, rail_w, h);
+        let sidebar_rect = Rect::new(rail_w, 0.0, (sidebar_right_x - rail_w).max(120.0), h);
+        let search_box_rect = Rect::new(rail_w + 10.0, 14.0, (sidebar_rect.width - 52.0).max(80.0), 28.0);
+        let chat_list_rect = Rect::new(
+            rail_w,
+            header_h,
+            sidebar_rect.width,
+            (h - header_h).max(100.0),
+        );
+        let chat_x = sidebar_right_x;
+        let chat_w = (w - chat_x).max(200.0);
+        let chat_header_rect = Rect::new(chat_x, 0.0, chat_w, header_h);
+        let message_area_rect = Rect::new(
+            chat_x,
+            header_h,
+            chat_w,
+            (h - header_h - composer_h).max(120.0),
+        );
+        let composer_toolbar_rect = Rect::new(chat_x, h - composer_h, chat_w, toolbar_h);
+        let composer_rect = Rect::new(
+            chat_x,
+            h - composer_h + toolbar_h,
+            chat_w,
+            (composer_h - toolbar_h).max(70.0),
+        );
+
+        Self {
+            rail_rect,
+            sidebar_rect,
+            search_box_rect,
+            chat_list_rect,
+            chat_header_rect,
+            message_area_rect,
+            composer_toolbar_rect,
+            composer_rect,
+            sidebar_right_x,
+        }
+    }
+}
+
+/// Detect the vertical divider between the sidebar and chat pane by scanning for a full-height border line.
+fn detect_sidebar_divider(snap: &WindowSnapshot, rail_w: f64, w: f64) -> Option<f64> {
+    let min_x = (rail_w + 210.0) as i32;
+    let max_x = ((w * 0.44).min(rail_w + 380.0)) as i32;
+    if max_x <= min_x {
+        return None;
+    }
+
+    let h = snap.logical_height();
+    let sample_ys = [
+        18.0_f64.min(h * 0.05),
+        42.0_f64.min(h * 0.08),
+        h * 0.18,
+        h * 0.30,
+        h * 0.45,
+        h * 0.60,
+        h * 0.75,
+        h * 0.88,
+    ];
+
+    let mut best_x: Option<f64> = None;
+    let mut best_score = 0.0;
+
+    for x in min_x..max_x {
+        let mut edge_hits = 0;
+        let mut total_diff = 0.0;
+        let mut prev_mid: Option<[u8; 4]> = None;
+        let mut mid_consistency = 0;
+
+        for &y in &sample_ys {
+            let p_left = snap.pixel_at_logical((x - 3) as f64, y);
+            let p_mid = snap.pixel_at_logical(x as f64, y);
+            let p_right = snap.pixel_at_logical((x + 3) as f64, y);
+            let diff_l = color_dist(p_left, p_mid);
+            let diff_r = color_dist(p_mid, p_right);
+            let diff_lr = color_dist(p_left, p_right);
+            if (diff_l > 5.0 && diff_r > 5.0) || diff_lr > 10.0 {
+                edge_hits += 1;
+                total_diff += diff_l + diff_r + diff_lr;
+            }
+            if let Some(pm) = prev_mid {
+                if color_dist(pm, p_mid) < 12.0 {
+                    mid_consistency += 1;
+                }
+            }
+            prev_mid = Some(p_mid);
+        }
+        if edge_hits >= 6 && mid_consistency >= 4 {
+            let score = (edge_hits as f64) * 50.0 + (mid_consistency as f64) * 30.0 + total_diff;
+            if score > best_score {
+                best_score = score;
+                best_x = Some(x as f64);
+            }
+        }
+    }
+
+    best_x
+}
+
+fn color_dist(a: [u8; 4], b: [u8; 4]) -> f64 {
+    let dr = (a[0] as f64) - (b[0] as f64);
+    let dg = (a[1] as f64) - (b[1] as f64);
+    let db = (a[2] as f64) - (b[2] as f64);
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+fn is_red_badge_pixel(p: [u8; 4]) -> bool {
+    p[0] > 205 && p[1] < 95 && p[2] < 95
+}
+
+fn is_green_self_bubble(p: [u8; 4], dark_mode: bool) -> bool {
+    if dark_mode {
+        // Dark mode WeChat self bubble: ~#2B8A4E / #3EB575 / #269B56
+        p[1] > 100 && (p[1] as i32) - (p[0] as i32) > 28 && (p[1] as i32) - (p[2] as i32) > 12
+    } else {
+        // Light mode WeChat self bubble: ~#95EC69 / #89D961
+        p[1] > 185 && (p[1] as i32) - (p[0] as i32) > 25 && (p[1] as i32) - (p[2] as i32) > 45
+    }
+}
+
+fn looks_like_time_str(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 24 {
+        return false;
+    }
+    let re = Regex::new(
+        r"^(\d{1,2}:\d{2}|Yesterday|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}/\d{1,2}|\d{2,4}/\d{1,2}/\d{1,2}|\d{1,2}月\d{1,2}日)",
+    )
+    .unwrap();
+    re.is_match(t)
+}
+
+/// Detect the currently active chat title from the chat header bar.
+pub fn detect_active_chat_title(
+    snap: &WindowSnapshot,
+    layout: &MainWindowLayout,
+) -> Option<String> {
+    let header_rect = Rect::new(
+        layout.chat_header_rect.x + 8.0,
+        layout.chat_header_rect.y,
+        (layout.chat_header_rect.width - 16.0).max(40.0),
+        layout.chat_header_rect.height,
+    );
+    let mut boxes = snap.ocr_rect(header_rect);
+    if boxes.is_empty() {
+        return None;
+    }
+    // Sort left-to-right, pick the main title on the left half of the header
+    boxes.sort_by(|a, b| a.rect.x.partial_cmp(&b.rect.x).unwrap());
+    let header_mid = layout.chat_header_rect.x + layout.chat_header_rect.width * 0.72;
+    let parts: Vec<String> = boxes
+        .into_iter()
+        .filter(|b| {
+            let t = b.text.trim();
+            b.rect.x < header_mid
+                && t != "..."
+                && t != "···"
+                && !t.eq_ignore_ascii_case("search")
+                && !t.eq_ignore_ascii_case("q search")
+                && t != "搜索"
+                && t != "+"
+        })
+        .map(|b| b.text.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Parse visible recent chats from the WeChat sidebar using Vision OCR + pixel badge detection.
+pub fn parse_sidebar_chats(
+    snap: &WindowSnapshot,
+    layout: &MainWindowLayout,
+) -> Vec<ChatSession> {
+    let mut boxes = snap.ocr_rect(layout.chat_list_rect);
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+
+    // Sort top-to-bottom
+    boxes.sort_by(|a, b| a.rect.y.partial_cmp(&b.rect.y).unwrap());
+
+    // WeChat sidebar rows are ~64pt tall. Cluster boxes into rows.
+    let row_height = 64.0;
+    let text_min_x = layout.chat_list_rect.x + 52.0; // skip avatar area
+    let time_min_x = layout.chat_list_rect.right() - 78.0;
+
+    let mut rows: Vec<(f64, Vec<OcrTextBox>)> = Vec::new();
+    for b in boxes {
+        // Ignore pure badge numbers on the avatar column (x < text_min_x) for row creation
+        let cy = b.rect.y + b.rect.height / 2.0;
+        if let Some(last) = rows.last_mut() {
+            if (cy - last.0).abs() < 42.0 {
+                last.1.push(b);
+                continue;
+            }
+        }
+        rows.push((cy, vec![b]));
+    }
+
+    let mut sessions = Vec::new();
+    for (row_cy, mut row_boxes) in rows {
+        row_boxes.sort_by(|a, b| {
+            a.rect
+                .y
+                .partial_cmp(&b.rect.y)
+                .unwrap()
+                .then_with(|| a.rect.x.partial_cmp(&b.rect.x).unwrap())
+        });
+
+        let mut unread_count: Option<u32> = None;
+        let mut name_parts: Vec<(f64, String)> = Vec::new();
+        let mut preview_parts: Vec<String> = Vec::new();
+        let mut time_str: Option<String> = None;
+
+        // Top line vs bottom line inside the row
+        let min_y = row_boxes
+            .iter()
+            .filter(|b| b.rect.x >= text_min_x)
+            .map(|b| b.rect.y)
+            .fold(f64::INFINITY, f64::min);
+
+        for b in &row_boxes {
+            let txt = b.text.trim();
+            if txt.is_empty() {
+                continue;
+            }
+            if b.rect.x < text_min_x {
+                // Badge number sitting on avatar top-right
+                if let Ok(n) = txt.trim_end_matches('+').parse::<u32>() {
+                    unread_count = Some(n);
+                }
+                continue;
+            }
+            let is_top_line = (b.rect.y - min_y) < 16.0;
+            if is_top_line && b.rect.x >= time_min_x && looks_like_time_str(txt) {
+                time_str = Some(txt.to_string());
+            } else if is_top_line {
+                name_parts.push((b.rect.x, txt.to_string()));
+            } else {
+                preview_parts.push(txt.to_string());
+            }
+        }
+
+        if name_parts.is_empty() {
+            continue;
+        }
+        name_parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let name = name_parts
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = if preview_parts.is_empty() {
+            None
+        } else {
+            Some(preview_parts.join(" "))
+        };
+
+        // Scan avatar top-right corner for red unread badge pixels
+        let mut red_pixels = 0;
+        let av_x0 = (layout.chat_list_rect.x + 36.0) as i32;
+        let av_x1 = (layout.chat_list_rect.x + 62.0) as i32;
+        let av_y0 = ((row_cy - row_height * 0.45).max(layout.chat_list_rect.y)) as i32;
+        let av_y1 = ((row_cy - 2.0).max(layout.chat_list_rect.y)) as i32;
+        for y in (av_y0..av_y1).step_by(2) {
+            for x in (av_x0..av_x1).step_by(2) {
+                if is_red_badge_pixel(snap.pixel_at_logical(x as f64, y as f64)) {
+                    red_pixels += 1;
+                }
+            }
+        }
+
+        let unread = red_pixels >= 4 || unread_count.is_some();
+        let preview_ref = preview.as_deref().unwrap_or("");
+        let mentioned_me = preview_ref.contains("[You were mentioned]")
+            || preview_ref.contains("[有人@我]")
+            || preview_ref.contains("[@All]");
+        let has_draft = preview_ref.contains("[Draft]") || preview_ref.contains("[草稿]");
+
+        // Check if this row is selected/active by comparing background to the chat list edge
+        let bg_sample = snap.pixel_at_logical(layout.chat_list_rect.x + 4.0, row_cy);
+        let default_bg = snap.pixel_at_logical(
+            layout.chat_list_rect.x + 4.0,
+            layout.chat_list_rect.bottom() - 6.0,
+        );
+        let is_active = color_dist(bg_sample, default_bg) > 12.0;
+
+        sessions.push(ChatSession {
+            name,
+            unread,
+            unread_count: if unread {
+                Some(unread_count.unwrap_or(1))
+            } else {
+                None
+            },
+            muted: false,
+            pinned: false,
+            mentioned_me,
+            has_draft,
+            time: time_str,
+            preview,
+            is_active,
+        });
+    }
+
+    sessions
+}
+
+/// Parse visible messages in the active chat pane using Vision OCR + bubble geometry/color.
+pub fn parse_chat_messages(
+    snap: &WindowSnapshot,
+    layout: &MainWindowLayout,
+) -> Vec<ChatMessage> {
+    let mut boxes = snap.ocr_rect(layout.message_area_rect);
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+
+    let dark_mode = snap.is_dark_mode();
+    let pane_x = layout.message_area_rect.x;
+    let pane_w = layout.message_area_rect.width;
+    let pane_mid_x = pane_x + pane_w / 2.0;
+
+    // Sort top-to-bottom, then left-to-right
+    boxes.sort_by(|a, b| {
+        a.rect
+            .y
+            .partial_cmp(&b.rect.y)
+            .unwrap()
+            .then_with(|| a.rect.x.partial_cmp(&b.rect.x).unwrap())
+    });
+
+    let voice_re = Regex::new(r#"^(\d{1,2})\s*["”″']$"#).unwrap();
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut current_time: Option<String> = None;
+
+    // Group vertically close lines from the same side into a single bubble
+    for b in boxes {
+        let txt = b.text.trim().to_string();
+        if txt.is_empty() {
+            continue;
+        }
+
+        let (cx, cy) = b.rect.center();
+        let centered = (cx - pane_mid_x).abs() < pane_w * 0.14 && b.rect.width < pane_w * 0.45;
+
+        if centered && (looks_like_time_str(&txt) || txt.contains("recalled") || txt.contains("撤回") || txt.contains("invited") || txt.contains("邀请")) {
+            if looks_like_time_str(&txt) {
+                current_time = Some(txt.clone());
+            }
+            messages.push(ChatMessage {
+                sender: MessageSender::System,
+                text: txt,
+                time: current_time.clone(),
+                sender_name: None,
+                msg_type: Some("system".to_string()),
+                is_voice: None,
+                voice_transcribed: None,
+                voice_duration_sec: None,
+                quoted_text: None,
+                forwarded_messages: None,
+            });
+            continue;
+        }
+
+        // Sample bubble background color around the OCR box
+        let probe_left = snap.pixel_at_logical((b.rect.x - 4.0).max(pane_x), cy);
+        let probe_right = snap.pixel_at_logical((b.rect.right() + 4.0).min(pane_x + pane_w - 1.0), cy);
+        let is_green = is_green_self_bubble(probe_left, dark_mode)
+            || is_green_self_bubble(probe_right, dark_mode);
+
+        let right_aligned = b.rect.right() > pane_x + pane_w * 0.72 && b.rect.x > pane_x + pane_w * 0.28;
+        let sender = if is_green || right_aligned {
+            MessageSender::SelfUser
+        } else {
+            MessageSender::Other
+        };
+
+        let mut is_voice = None;
+        let mut voice_duration = None;
+        if let Some(caps) = voice_re.captures(&txt) {
+            if let Ok(sec) = caps[1].parse::<u32>() {
+                is_voice = Some(true);
+                voice_duration = Some(sec);
+            }
+        }
+
+        // Merge consecutive lines belonging to the same bubble
+        let merge = if let Some(prev) = messages.last() {
+            prev.sender == sender
+                && prev.sender != MessageSender::System
+                && prev.is_voice.is_none()
+                && is_voice.is_none()
+                && prev.time == current_time
+        } else {
+            false
+        };
+
+        // Only merge if vertically close (approximate by checking if we didn't have a huge gap)
+        // We track simple line merging conservatively:
+        if merge && txt.len() < 120 && messages.last().map(|m| m.text.len()).unwrap_or(0) < 400 {
+            if let Some(prev) = messages.last_mut() {
+                prev.text.push('\n');
+                prev.text.push_str(&txt);
+                continue;
+            }
+        }
+
+        messages.push(ChatMessage {
+            sender,
+            text: txt,
+            time: current_time.clone(),
+            sender_name: None,
+            msg_type: if is_voice == Some(true) {
+                Some("voice".to_string())
+            } else {
+                Some("text".to_string())
+            },
+            is_voice,
+            voice_transcribed: if is_voice == Some(true) {
+                Some(false)
+            } else {
+                None
+            },
+            voice_duration_sec: voice_duration,
+            quoted_text: None,
+            forwarded_messages: None,
+        });
+    }
+
+    messages
+}

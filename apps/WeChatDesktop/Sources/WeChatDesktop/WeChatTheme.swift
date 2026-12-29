@@ -1,0 +1,245 @@
+import AppKit
+import AVFoundation
+import SwiftUI
+
+// MARK: - Official macOS WeChat 4.x Adaptive Color Palette
+
+enum WeChatTheme {
+    /// Official WeChat signature green (#07C160)
+    static let green = Color(red: 0.027, green: 0.757, blue: 0.376)
+    static let greenHover = Color(red: 0.024, green: 0.678, blue: 0.337)
+
+    /// Official unread badge red (#FA5151)
+    static let badgeRed = Color(red: 0.980, green: 0.318, blue: 0.318)
+
+    /// Official Moments / link blue (#576B95)
+    static let linkBlue = Color(red: 0.341, green: 0.420, blue: 0.584)
+
+    /// Left icon rail background (always dark like official macOS WeChat)
+    static let railBackground = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.11, green: 0.11, blue: 0.11, alpha: 1)
+            : NSColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1)
+    })
+
+    /// Sidebar chat list background (#ECECEC light / #1E1E1E dark)
+    static let sidebarBackground = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.145, green: 0.145, blue: 0.145, alpha: 1)
+            : NSColor(red: 0.933, green: 0.933, blue: 0.933, alpha: 1)
+    })
+
+    /// Sidebar search bar fill
+    static let searchFieldBackground = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.21, green: 0.21, blue: 0.21, alpha: 1)
+            : NSColor(red: 0.886, green: 0.886, blue: 0.886, alpha: 1)
+    })
+
+    /// Selected chat row background (#C8C8C8 / #D6D6D6 light, #333333 dark)
+    static let selectedRow = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.23, green: 0.23, blue: 0.23, alpha: 1)
+            : NSColor(red: 0.84, green: 0.84, blue: 0.84, alpha: 1)
+    })
+
+    /// Pinned chat row tint
+    static let pinnedRow = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.17, green: 0.17, blue: 0.17, alpha: 1)
+            : NSColor(red: 0.90, green: 0.90, blue: 0.90, alpha: 1)
+    })
+
+    /// Main chat canvas background (#F5F5F5 light / #191919 dark)
+    static let chatCanvas = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.10, green: 0.10, blue: 0.10, alpha: 1)
+            : NSColor(red: 0.961, green: 0.961, blue: 0.961, alpha: 1)
+    })
+
+    /// Composer / top header bar background
+    static let headerBackground = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.115, green: 0.115, blue: 0.115, alpha: 1)
+            : NSColor(red: 0.961, green: 0.961, blue: 0.961, alpha: 1)
+    })
+
+    /// Self message bubble (#95EC69 light / #3EB575 dark)
+    static let selfBubble = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.243, green: 0.710, blue: 0.459, alpha: 1)
+            : NSColor(red: 0.584, green: 0.925, blue: 0.412, alpha: 1)
+    })
+
+    /// Other message bubble (#FFFFFF light / #2C2C2C dark)
+    static let otherBubble = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.173, green: 0.173, blue: 0.173, alpha: 1)
+            : NSColor.white
+    })
+
+    /// Quoted reply chip background
+    static let quoteChip = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1)
+            : NSColor(red: 0.90, green: 0.90, blue: 0.90, alpha: 1)
+    })
+
+    /// Subtle divider line
+    static let divider = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 1.0, alpha: 0.08)
+            : NSColor(white: 0.0, alpha: 0.08)
+    })
+
+    /// Card / surface background (Contacts profile, Favorites, Moments comments)
+    static let surface = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.145, green: 0.145, blue: 0.145, alpha: 1)
+            : NSColor.white
+    })
+
+    static let subtleSurface = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.16, green: 0.16, blue: 0.16, alpha: 1)
+            : NSColor(red: 0.968, green: 0.968, blue: 0.968, alpha: 1)
+    })
+}
+
+// MARK: - Official 4pt-Radius Square Avatar
+
+struct WeChatAvatar: View {
+    let name: String
+    var size: CGFloat = 40
+    var cornerRadius: CGFloat = 4
+    var customColor: Color? = nil
+
+    private var color: Color {
+        if let customColor { return customColor }
+        let palette: [Color] = [
+            Color(red: 0.18, green: 0.56, blue: 0.92),
+            Color(red: 0.03, green: 0.72, blue: 0.44),
+            Color(red: 0.93, green: 0.52, blue: 0.22),
+            Color(red: 0.55, green: 0.40, blue: 0.85),
+            Color(red: 0.86, green: 0.34, blue: 0.49),
+            Color(red: 0.16, green: 0.68, blue: 0.68),
+            Color(red: 0.35, green: 0.46, blue: 0.82),
+        ]
+        var hash = 5381
+        for scalar in name.unicodeScalars {
+            hash = ((hash << 5) &+ hash) &+ Int(scalar.value)
+        }
+        return palette[abs(hash) % palette.count]
+    }
+
+    private var initials: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "W" }
+        return String(trimmed.prefix(1)).uppercased()
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [color, color.opacity(0.82)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Text(initials)
+                .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+// MARK: - Official Pointed WeChat Bubble Shape
+
+struct WeChatBubbleShape: Shape {
+    let isSelf: Bool
+    let cornerRadius: CGFloat = 5
+    let tailSize: CGFloat = 6
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let r = cornerRadius
+        let t = tailSize
+        let bodyRect = isSelf
+            ? CGRect(x: rect.minX, y: rect.minY, width: rect.width - t, height: rect.height)
+            : CGRect(x: rect.minX + t, y: rect.minY, width: rect.width - t, height: rect.height)
+
+        path.addRoundedRect(in: bodyRect, cornerSize: CGSize(width: r, height: r))
+
+        // Add subtle official WeChat side pointer near top-third
+        let tipY = min(bodyRect.minY + 16, bodyRect.midY)
+        if isSelf {
+            path.move(to: CGPoint(x: bodyRect.maxX - 1, y: tipY - 5))
+            path.addLine(to: CGPoint(x: rect.maxX, y: tipY))
+            path.addLine(to: CGPoint(x: bodyRect.maxX - 1, y: tipY + 5))
+            path.closeSubpath()
+        } else {
+            path.move(to: CGPoint(x: bodyRect.minX + 1, y: tipY - 5))
+            path.addLine(to: CGPoint(x: rect.minX, y: tipY))
+            path.addLine(to: CGPoint(x: bodyRect.minX + 1, y: tipY + 5))
+            path.closeSubpath()
+        }
+        return path
+    }
+}
+
+// MARK: - Inline Audio Playback Controller (AVAudioPlayer)
+
+@MainActor
+final class AudioPlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    static let shared = AudioPlaybackController()
+
+    @Published var playingMessageId: String? = nil
+    @Published var progress: Double = 0
+    @Published var isLoadingMessageId: String? = nil
+
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+
+    func play(url: URL, messageId: String) {
+        if playingMessageId == messageId {
+            stop()
+            return
+        }
+        stop()
+        do {
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.delegate = self
+            p.prepareToPlay()
+            p.play()
+            player = p
+            playingMessageId = messageId
+            progress = 0
+            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let p = self.player, p.duration > 0 else { return }
+                    self.progress = p.currentTime / p.duration
+                }
+            }
+        } catch {
+            stop()
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        player?.stop()
+        player = nil
+        playingMessageId = nil
+        progress = 0
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            self.stop()
+        }
+    }
+}

@@ -1,0 +1,107 @@
+pub mod commands;
+pub mod events;
+pub mod types;
+
+pub use commands::*;
+pub use events::*;
+pub use types::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn command_roundtrip_all_variants() {
+        let samples = vec![
+            json!({"tool": "wechat_status", "args": {}}),
+            json!({"tool": "list_wechat_instances", "args": {}}),
+            json!({"tool": "list_recent_chats", "args": {"limit": 10, "unread_only": true}}),
+            json!({"tool": "poll_unread_updates", "args": {"reset_baseline": false}}),
+            json!({"tool": "fetch_messages_by_chat", "args": {"chat_name": "Alice", "limit": 15}}),
+            json!({"tool": "search_chat_messages", "args": {"query": "invoice"}}),
+            json!({"tool": "search_chat_history", "args": {"chat_name": "Alice", "category": "files"}}),
+            json!({"tool": "reply_to_messages_by_chat", "args": {"chat_name": "Alice", "messages": ["hi"], "mention_all": false}}),
+            json!({"tool": "forward_message_by_chat", "args": {"to_chat_name": ["Bob"], "confirm_forward": false}}),
+            json!({"tool": "recall_message", "args": {"chat_name": "Alice", "confirm": false}}),
+            json!({"tool": "delete_message", "args": {"chat_name": "Alice", "query": "test"}}),
+            json!({"tool": "download_chat_media", "args": {"chat_name": "Alice"}}),
+            json!({"tool": "read_chat_link", "args": {"chat_name": "Alice"}}),
+            json!({"tool": "manage_chat_session", "args": {"chat_name": "Alice", "action": "pin"}}),
+            json!({"tool": "get_chat_info", "args": {"chat_name": "Alice"}}),
+            json!({"tool": "edit_contact_info", "args": {"chat_name": "Alice", "remark": "Boss"}}),
+            json!({"tool": "edit_group_chat_info", "args": {"chat_name": "Team", "group_remark": "Eng"}}),
+            json!({"tool": "create_group_chat", "args": {"members": ["Alice", "Bob"], "confirm": false}}),
+            json!({"tool": "manage_group_chat", "args": {"chat_name": "Team", "action": "rename_group", "new_name": "Core"}}),
+            json!({"tool": "add_contact_by_wechat_id", "args": {"wechat_id": "wxid_123"}}),
+            json!({"tool": "list_contacts", "args": {"limit": 20}}),
+            json!({"tool": "list_friend_requests", "args": {"limit": 5}}),
+            json!({"tool": "handle_friend_request", "args": {"name": "Charlie", "action": "accept"}}),
+            json!({"tool": "manage_contact", "args": {"chat_name": "Alice", "action": "star"}}),
+            json!({"tool": "read_moments", "args": {"scope": "timeline", "limit": 5}}),
+            json!({"tool": "interact_moment", "args": {"action": "like", "query": "coffee"}}),
+            json!({"tool": "publish_moment", "args": {"content": "hello", "publish": false}}),
+            json!({"tool": "favorite_message", "args": {"chat_name": "Alice", "query": "key"}}),
+            json!({"tool": "list_favorites", "args": {"limit": 10}}),
+            json!({"tool": "send_sticker", "args": {"chat_name": "Alice", "emoji_code": "[Smile]"}}),
+            json!({"tool": "transcribe_voice", "args": {"chat_name": "Alice"}}),
+        ];
+
+        assert_eq!(samples.len(), 31);
+        for sample in samples {
+            let expected_name = sample["tool"].as_str().unwrap().to_string();
+            let cmd: WeChatCommand = serde_json::from_value(sample).expect("deserialize command");
+            assert_eq!(cmd.tool_name(), expected_name);
+        }
+    }
+
+    #[test]
+    fn rect_geometry_and_iou() {
+        let a = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let b = Rect::new(50.0, 0.0, 100.0, 100.0);
+        assert!((a.intersection_area(&b) - 5000.0).abs() < 1e-6);
+        assert!((a.iou(&b) - (5000.0 / 15000.0)).abs() < 1e-6);
+        assert!(a.contains_point(50.0, 50.0));
+        assert!(!a.contains_point(101.0, 50.0));
+    }
+
+    #[test]
+    fn ws_frame_serialization() {
+        let req = WsClientMessage::Invoke {
+            request_id: "req-1".into(),
+            command: WeChatCommand::WechatStatus { pid: None },
+        };
+        let s = serde_json::to_string(&req).unwrap();
+        let parsed: WsClientMessage = serde_json::from_str(&s).unwrap();
+        match parsed {
+            WsClientMessage::Invoke { request_id, command } => {
+                assert_eq!(request_id, "req-1");
+                assert_eq!(command.tool_name(), "wechat_status");
+            }
+            _ => panic!("expected Invoke"),
+        }
+
+        let sub = WsClientMessage::Subscribe { pid: Some(1746) };
+        let s2 = serde_json::to_string(&sub).unwrap();
+        let parsed2: WsClientMessage = serde_json::from_str(&s2).unwrap();
+        match parsed2 {
+            WsClientMessage::Subscribe { pid } => assert_eq!(pid, Some(1746)),
+            _ => panic!("expected Subscribe"),
+        }
+    }
+
+    #[test]
+    fn command_default_pid_respects_explicit_pid() {
+        let mut cmd = WeChatCommand::ListRecentChats {
+            limit: 10,
+            unread_only: false,
+            pid: None,
+        };
+        assert_eq!(cmd.pid(), None);
+        cmd.set_default_pid(728);
+        assert_eq!(cmd.pid(), Some(728));
+        // Should not overwrite explicit pid
+        cmd.set_default_pid(1746);
+        assert_eq!(cmd.pid(), Some(728));
+    }
+}
