@@ -1,19 +1,23 @@
 mod cache;
 
+use std::collections::HashSet;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use clap::Parser;
+use futures_util::stream;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -55,6 +59,10 @@ struct Args {
     /// SQLite cache database path for chats & message history
     #[arg(long, env = "WECHAT_RELAY_DB")]
     db_path: Option<PathBuf>,
+
+    /// TTL in hours for temporary uploaded/exported media files (0 disables cleanup)
+    #[arg(long, default_value_t = 24, env = "WECHAT_RELAY_MEDIA_TTL_HOURS")]
+    media_ttl_hours: u64,
 }
 
 struct AppState {
@@ -63,6 +71,7 @@ struct AppState {
     events_tx: broadcast::Sender<RelayEvent>,
     token: Option<String>,
     host_name: String,
+    mcp_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +189,35 @@ async fn main() {
         events_tx: events_tx.clone(),
         token: args.token.clone(),
         host_name,
+        mcp_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
     });
+
+    // Spawn periodic TTL cleanup task for uploaded & exported media directories
+    if args.media_ttl_hours > 0 {
+        let ttl = Duration::from_secs(args.media_ttl_hours.saturating_mul(3600));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
+            loop {
+                ticker.tick().await;
+                let now = SystemTime::now();
+                for dir in [UPLOAD_DIR, MEDIA_DIR] {
+                    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+                        while let Ok(Some(entry)) = rd.next_entry().await {
+                            if let Ok(meta) = entry.metadata().await {
+                                if meta.is_file() {
+                                    if let Ok(modified) = meta.modified() {
+                                        if now.duration_since(modified).unwrap_or_default() > ttl {
+                                            let _ = tokio::fs::remove_file(entry.path()).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Spawn background multi-instance unread poller + instance watcher + heartbeat broadcaster
     if args.poll_interval_ms > 0 {
@@ -340,7 +377,8 @@ async fn main() {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([HeaderName::from_static("mcp-session-id")]);
 
     let app = Router::new()
         .route("/", get(serve_desktop_ui))
@@ -357,7 +395,12 @@ async fn main() {
         .route("/api/v1/media/upload", post(media_upload_handler))
         .route("/api/v1/media/file", get(media_file_handler))
         .route("/api/v1/media/{id}", get(media_by_id_handler))
-        .route("/mcp", post(mcp_http_handler))
+        .route(
+            "/mcp",
+            post(mcp_http_handler)
+                .get(mcp_sse_handler)
+                .delete(mcp_delete_handler),
+        )
         .route("/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(cors)
@@ -1031,17 +1074,27 @@ async fn mcp_http_handler(
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
+    let mut new_session_id: Option<String> = None;
     let resp = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "wechat-relay-mcp", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "WeChat Relay Streamable HTTP MCP endpoint. All 31 WeChat tools are available over HTTP."
-            }
-        }),
+        "initialize" => {
+            let sid = Uuid::new_v4().to_string();
+            state
+                .mcp_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone());
+            new_session_id = Some(sid);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "wechat-relay-mcp", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "WeChat Relay Streamable HTTP MCP endpoint. All 31 WeChat tools are available over HTTP."
+                }
+            })
+        }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
@@ -1082,5 +1135,80 @@ async fn mcp_http_handler(
         }),
     };
 
-    (StatusCode::OK, Json(resp)).into_response()
+    let mut response = (StatusCode::OK, Json(resp)).into_response();
+    let session_hdr = new_session_id.or_else(|| {
+        headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    });
+    if let Some(sid) = session_hdr {
+        if let Ok(val) = HeaderValue::from_str(&sid) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("mcp-session-id"), val);
+        }
+    }
+    response
+}
+
+async fn mcp_sse_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        let valid = state
+            .mcp_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(sid);
+        if !valid {
+            return (StatusCode::NOT_FOUND, "Unknown MCP session").into_response();
+        }
+    }
+
+    let rx = state.events_tx.subscribe();
+    let event_stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/wechat/event",
+                        "params": ev
+                    });
+                    let data = serde_json::to_string(&payload).unwrap_or_default();
+                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(data)), rx));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn mcp_delete_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        state
+            .mcp_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sid);
+    }
+    StatusCode::NO_CONTENT.into_response()
 }

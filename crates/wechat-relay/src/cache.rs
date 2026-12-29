@@ -65,8 +65,38 @@ impl RelayCache {
              CREATE INDEX IF NOT EXISTS idx_cached_messages_lookup
                  ON cached_messages(pid, chat_name, id DESC);
              CREATE INDEX IF NOT EXISTS idx_cached_messages_text
-                 ON cached_messages(text);",
+                 ON cached_messages(text);
+             CREATE VIRTUAL TABLE IF NOT EXISTS cached_messages_fts
+                 USING fts5(chat_name, sender_name, text, content='cached_messages', content_rowid='id', tokenize='unicode61');
+             CREATE TRIGGER IF NOT EXISTS cached_messages_ai AFTER INSERT ON cached_messages BEGIN
+                 INSERT INTO cached_messages_fts(rowid, chat_name, sender_name, text)
+                 VALUES (new.id, new.chat_name, COALESCE(new.sender_name, ''), new.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS cached_messages_ad AFTER DELETE ON cached_messages BEGIN
+                 INSERT INTO cached_messages_fts(cached_messages_fts, rowid, chat_name, sender_name, text)
+                 VALUES ('delete', old.id, old.chat_name, COALESCE(old.sender_name, ''), old.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS cached_messages_au AFTER UPDATE ON cached_messages BEGIN
+                 INSERT INTO cached_messages_fts(cached_messages_fts, rowid, chat_name, sender_name, text)
+                 VALUES ('delete', old.id, old.chat_name, COALESCE(old.sender_name, ''), old.text);
+                 INSERT INTO cached_messages_fts(rowid, chat_name, sender_name, text)
+                 VALUES (new.id, new.chat_name, COALESCE(new.sender_name, ''), new.text);
+             END;",
         )?;
+        // One-time FTS5 rebuild if existing messages haven't been indexed yet
+        let msg_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM cached_messages", [], |r| r.get(0))?;
+        if msg_count > 0 {
+            let fts_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM cached_messages_fts", [], |r| r.get(0))
+                .unwrap_or(0);
+            if fts_count == 0 {
+                let _ = conn.execute(
+                    "INSERT INTO cached_messages_fts(cached_messages_fts) VALUES('rebuild')",
+                    [],
+                );
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
@@ -242,13 +272,58 @@ impl RelayCache {
         limit: usize,
     ) -> rusqlite::Result<Vec<SearchHit>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let escaped = query
-            .trim()
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Try FTS5 full-text search first (token-quoted prefix match)
+        let fts_terms: Vec<String> = trimmed
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+            .collect();
+        let mut out = Vec::new();
+        if !fts_terms.is_empty() {
+            let fts_query = fts_terms.join(" ");
+            let fts_res = if let Some(p) = pid {
+                conn.prepare(
+                    "SELECT m.chat_name, m.sender, m.sender_name, m.text, m.time, m.msg_type
+                     FROM cached_messages_fts f
+                     JOIN cached_messages m ON m.id = f.rowid
+                     WHERE m.pid = ?1 AND cached_messages_fts MATCH ?2
+                     ORDER BY m.id DESC LIMIT ?3",
+                )
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(params![p, fts_query, limit as i64], map_search_row)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                })
+            } else {
+                conn.prepare(
+                    "SELECT m.chat_name, m.sender, m.sender_name, m.text, m.time, m.msg_type
+                     FROM cached_messages_fts f
+                     JOIN cached_messages m ON m.id = f.rowid
+                     WHERE cached_messages_fts MATCH ?1
+                     ORDER BY m.id DESC LIMIT ?2",
+                )
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(params![fts_query, limit as i64], map_search_row)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                })
+            };
+            if let Ok(hits) = fts_res {
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+        }
+
+        // Fallback to escaped LIKE search (handles CJK mid-word substrings & symbols)
+        let escaped = trimmed
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
         let pattern = format!("%{}%", escaped);
-        let mut out = Vec::new();
         if let Some(p) = pid {
             let mut stmt = conn.prepare(
                 "SELECT chat_name, sender, sender_name, text, time, msg_type

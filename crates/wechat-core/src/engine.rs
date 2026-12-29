@@ -1079,6 +1079,7 @@ impl WeChatEngine {
         let out_dir_clean = out_dir.trim_end_matches('/');
         let mut file_path = format!("{}/{}", out_dir_clean, file_name);
         let mut saved_native = false;
+        let mut voice_transcription: Option<String> = None;
         if query.is_some() {
             let (tx, ty) = target_rect.center();
             let _ = right_click_local(&win, tx, ty);
@@ -1122,6 +1123,25 @@ impl WeChatEngine {
                     if !saved_native {
                         let _ = press_key(&win, KEY_ESCAPE, 0);
                     }
+                } else if matches!(media_type, Some("voice") | Some("audio")) {
+                    // macOS WeChat does not expose Save As for voice bubbles; attempt Audio-to-Text
+                    if let Some(tr_item) = find_ocr_target(&menu_snap, full, "Audio to Text", 1)
+                        .or_else(|| find_ocr_target(&menu_snap, full, "Convert to Text", 1))
+                        .or_else(|| find_ocr_target(&menu_snap, full, "转文字", 1))
+                    {
+                        let (ix, iy) = tr_item.center();
+                        let _ = click_local(&win, ix, iy);
+                        sleep_ms(900);
+                        if let Ok(after_snap) = WindowSnapshot::capture(win.clone(), false) {
+                            let after_layout = MainWindowLayout::detect(&after_snap);
+                            let after_msgs = parse_chat_messages(&after_snap, &after_layout);
+                            if let Some(last_m) = after_msgs.last() {
+                                voice_transcription = Some(last_m.text.clone());
+                            }
+                        }
+                    } else {
+                        let _ = press_key(&win, KEY_ESCAPE, 0);
+                    }
                 } else {
                     let _ = press_key(&win, KEY_ESCAPE, 0);
                 }
@@ -1151,6 +1171,7 @@ impl WeChatEngine {
             "media_type": media_type.unwrap_or("image"),
             "path": file_path,
             "saved_native": saved_native,
+            "transcription": voice_transcription,
             "width": cw,
             "height": ch,
         })))
@@ -1167,6 +1188,9 @@ impl WeChatEngine {
         include_content: bool,
         pid: Option<i32>,
     ) -> Result<ToolResponse> {
+        static URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let url_re = URL_RE.get_or_init(|| regex::Regex::new(r"https?://[^\s]+").unwrap());
+
         let _guard = self.gui_lock.lock();
         let win = find_main_window(pid)?;
         let opened = open_chat_by_name(&win, chat_name)?;
@@ -1175,19 +1199,56 @@ impl WeChatEngine {
 
         let q = query.unwrap_or("http");
         let target = find_ocr_target(&snap, layout.message_area_rect, q, occurrence);
-        let msgs = parse_chat_messages(&snap, &layout);
-        let url_re = regex::Regex::new(r"https?://[^\s]+").unwrap();
         let mut urls: Vec<String> = Vec::new();
-        for m in &msgs {
-            for cap in url_re.find_iter(&m.text) {
-                urls.push(cap.as_str().to_string());
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // If a link card was matched, try right-click -> "Copy Link" / "复制链接" / "Copy"
+        if let Some(card_rect) = target {
+            let _clip_guard = ffi::ClipboardGuard::capture();
+            let _ = ffi::clipboard_set_text("");
+            let (cx, cy) = card_rect.center();
+            let _ = right_click_local(&win, cx, cy);
+            sleep_ms(220);
+            if let Ok(menu_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
+                let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+                if let Some(copy_item) = find_ocr_target(&menu_snap, full, "Copy Link", 1)
+                    .or_else(|| find_ocr_target(&menu_snap, full, "复制链接", 1))
+                    .or_else(|| find_ocr_target(&menu_snap, full, "Copy", 1))
+                    .or_else(|| find_ocr_target(&menu_snap, full, "复制", 1))
+                {
+                    let (ix, iy) = copy_item.center();
+                    let _ = click_local(&win, ix, iy);
+                    sleep_ms(180);
+                    if let Some(clip) = ffi::clipboard_get_text() {
+                        for cap in url_re.find_iter(&clip) {
+                            let u = cap.as_str().to_string();
+                            if seen.insert(u.clone()) {
+                                urls.push(u);
+                            }
+                        }
+                    }
+                } else {
+                    let _ = press_key(&win, KEY_ESCAPE, 0);
+                }
             }
         }
 
+        let msgs = parse_chat_messages(&snap, &layout);
+        for m in &msgs {
+            for cap in url_re.find_iter(&m.text) {
+                let u = cap.as_str().to_string();
+                if seen.insert(u.clone()) {
+                    urls.push(u);
+                }
+            }
+        }
+
+        let primary_url = urls.first().cloned();
         Ok(ToolResponse::ok_value(json!({
             "chat_name": opened,
             "query": query,
             "matched_card": target.is_some(),
+            "primary_url": primary_url,
             "urls": urls,
             "include_content": include_content,
         })))

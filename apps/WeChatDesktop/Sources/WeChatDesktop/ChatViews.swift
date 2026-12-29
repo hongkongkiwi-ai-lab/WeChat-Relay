@@ -270,10 +270,64 @@ struct ChatDetailView: View {
     @State private var showStickerPopover = false
     @State private var showInfoDrawer = false
     @State private var showChatHistoryPopover = false
-    @State private var forwardTargetMessage: ChatMessage? = nil
-    @State private var forwardToInput = ""
+    @State private var forwardTargetMessages: [ChatMessage] = []
+    @State private var showForwardSheet = false
+    @State private var forwardSearch = ""
+    @State private var forwardSelectedChats: Set<String> = []
+    @State private var forwardManualInput = ""
+    @State private var isMultiSelectMode = false
+    @State private var selectedMessageIds: Set<String> = []
     @State private var lightboxImage: NSImage? = nil
     @State private var isDropTargeted = false
+
+    /// Active `@query` token at the end of `draftText` for interactive @mention autocomplete
+    private var activeMentionQuery: String? {
+        guard let atIdx = draftText.lastIndex(of: "@") else { return nil }
+        if atIdx > draftText.startIndex {
+            let prev = draftText[draftText.index(before: atIdx)]
+            if !prev.isWhitespace && !prev.isNewline { return nil }
+        }
+        let after = String(draftText[draftText.index(after: atIdx)...])
+        if after.contains(" ") || after.contains("\n") { return nil }
+        return after
+    }
+
+    private var mentionCandidates: [String] {
+        guard let q = activeMentionQuery?.lowercased() else { return [] }
+        var pool: [String] = ["All"]
+        var seen: Set<String> = ["all"]
+        for m in client.messages {
+            if let s = m.sender_name, !s.isEmpty, s != "Me", seen.insert(s.lowercased()).inserted {
+                pool.append(s)
+            }
+        }
+        for c in client.contacts {
+            if seen.insert(c.name.lowercased()).inserted {
+                pool.append(c.name)
+            }
+        }
+        if q.isEmpty { return Array(pool.prefix(8)) }
+        return Array(pool.filter { $0.lowercased().contains(q) }.prefix(8))
+    }
+
+    private func insertMention(_ name: String) {
+        guard let atIdx = draftText.lastIndex(of: "@") else { return }
+        draftText = String(draftText[..<atIdx]) + "@\(name) "
+    }
+
+    private var forwardCandidateNames: [String] {
+        var names: [String] = []
+        var seen: Set<String> = []
+        for c in client.chats where seen.insert(c.name).inserted {
+            names.append(c.name)
+        }
+        for c in client.contacts where seen.insert(c.name).inserted {
+            names.append(c.name)
+        }
+        let q = forwardSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return names }
+        return names.filter { $0.lowercased().contains(q) }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -291,6 +345,19 @@ struct ChatDetailView: View {
                                 .scaleEffect(0.7)
                         }
                         Spacer()
+                        Button {
+                            isMultiSelectMode.toggle()
+                            if !isMultiSelectMode { selectedMessageIds.removeAll() }
+                        } label: {
+                            Image(systemName: isMultiSelectMode ? "checkmark.circle.fill" : "checklist")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(isMultiSelectMode ? WeChatTheme.green : .primary.opacity(0.65))
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .help(isMultiSelectMode ? "Exit Multi-Select" : "Select Messages")
+
                         Button {
                             showInfoDrawer.toggle()
                             if showInfoDrawer {
@@ -335,8 +402,27 @@ struct ChatDetailView: View {
                                         chatName: chatName,
                                         client: client,
                                         audioPlayer: audioPlayer,
+                                        isSelectMode: isMultiSelectMode,
+                                        isSelected: selectedMessageIds.contains(msg.id),
+                                        onToggleSelect: {
+                                            if selectedMessageIds.contains(msg.id) {
+                                                selectedMessageIds.remove(msg.id)
+                                            } else {
+                                                selectedMessageIds.insert(msg.id)
+                                            }
+                                        },
+                                        onEnterSelectMode: {
+                                            isMultiSelectMode = true
+                                            selectedMessageIds.insert(msg.id)
+                                        },
                                         onQuote: { client.quotedMessage = msg },
-                                        onForward: { forwardTargetMessage = msg },
+                                        onForward: {
+                                            forwardTargetMessages = [msg]
+                                            forwardSelectedChats = []
+                                            forwardSearch = ""
+                                            forwardManualInput = ""
+                                            showForwardSheet = true
+                                        },
                                         onFavorite: { Task { await client.favoriteMessage(msg) } },
                                         onTranscribe: { Task { await client.transcribeVoice(message: msg) } },
                                         onDownloadMedia: { Task { await downloadMediaForMessage(msg) } },
@@ -490,6 +576,91 @@ struct ChatDetailView: View {
                     .padding(.bottom, 4)
                     .background(WeChatTheme.headerBackground)
 
+                    // Multi-Select Batch Action Bar
+                    if isMultiSelectMode {
+                        HStack(spacing: 14) {
+                            Text("\(selectedMessageIds.count) selected")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                let chosen = client.messages.filter { selectedMessageIds.contains($0.id) }
+                                guard !chosen.isEmpty else { return }
+                                forwardTargetMessages = chosen
+                                forwardSelectedChats = []
+                                forwardSearch = ""
+                                forwardManualInput = ""
+                                showForwardSheet = true
+                            } label: {
+                                Label("Forward", systemImage: "arrowshape.turn.up.right")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(WeChatTheme.green)
+                            .controlSize(.small)
+                            .disabled(selectedMessageIds.isEmpty)
+
+                            Button(role: .destructive) {
+                                let chosen = client.messages.filter { selectedMessageIds.contains($0.id) }
+                                Task {
+                                    for m in chosen {
+                                        await client.deleteMessage(m)
+                                    }
+                                    selectedMessageIds.removeAll()
+                                    isMultiSelectMode = false
+                                }
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(selectedMessageIds.isEmpty)
+
+                            Button("Cancel") {
+                                selectedMessageIds.removeAll()
+                                isMultiSelectMode = false
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 12))
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 8)
+                        .background(WeChatTheme.subtleSurface)
+                    }
+
+                    // Interactive @Mention Autocomplete Bar
+                    if !mentionCandidates.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(mentionCandidates, id: \.self) { name in
+                                    Button {
+                                        insertMention(name)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            WeChatAvatar(name: name, size: 18, cornerRadius: 3)
+                                            Text("@\(name)")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(.primary)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(WeChatTheme.surface)
+                                        .cornerRadius(6)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .stroke(WeChatTheme.divider, lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
+                        }
+                        .background(WeChatTheme.subtleSurface)
+                    }
+
                     // Official Borderless Text Composer + Bottom-Right Send Button
                     VStack(spacing: 0) {
                         TextEditor(text: $draftText)
@@ -561,37 +732,116 @@ struct ChatDetailView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: showInfoDrawer)
-        .sheet(item: $forwardTargetMessage) { msg in
-            VStack(spacing: 14) {
-                Text("Forward Message")
-                    .font(.headline)
-                Text(msg.text)
-                    .font(.caption)
-                    .lineLimit(3)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(WeChatTheme.subtleSurface)
-                    .cornerRadius(6)
-                TextField("Recipient chat names (comma-separated)", text: $forwardToInput)
-                    .textFieldStyle(.roundedBorder)
+        .sheet(isPresented: $showForwardSheet) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Button("Cancel") { forwardTargetMessage = nil }
+                    Text(forwardTargetMessages.count > 1
+                        ? "Forward \(forwardTargetMessages.count) Messages"
+                        : "Forward Message")
+                        .font(.headline)
                     Spacer()
-                    Button("Forward") {
-                        let targets = forwardToInput
+                    if !forwardSelectedChats.isEmpty {
+                        Text("\(forwardSelectedChats.count) selected")
+                            .font(.caption)
+                            .foregroundStyle(WeChatTheme.green)
+                    }
+                }
+
+                if let first = forwardTargetMessages.first {
+                    Text(forwardTargetMessages.count > 1
+                        ? "\(first.text) (+\(forwardTargetMessages.count - 1) more)"
+                        : first.text)
+                        .font(.caption)
+                        .lineLimit(2)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(WeChatTheme.subtleSurface)
+                        .cornerRadius(6)
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    TextField("Search chats or contacts...", text: $forwardSearch)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(WeChatTheme.searchFieldBackground)
+                .cornerRadius(6)
+
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(forwardCandidateNames, id: \.self) { name in
+                            let isPicked = forwardSelectedChats.contains(name)
+                            Button {
+                                if isPicked {
+                                    forwardSelectedChats.remove(name)
+                                } else {
+                                    forwardSelectedChats.insert(name)
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(isPicked ? WeChatTheme.green : .secondary)
+                                    WeChatAvatar(name: name, size: 26, cornerRadius: 4)
+                                    Text(name)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(isPicked ? WeChatTheme.green.opacity(0.08) : Color.clear)
+                                .cornerRadius(6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(height: 200)
+
+                TextField("Or type recipient names (comma-separated)", text: $forwardManualInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+
+                HStack {
+                    Button("Cancel") {
+                        showForwardSheet = false
+                        forwardTargetMessages = []
+                    }
+                    Spacer()
+                    Button("Send") {
+                        var targets = Array(forwardSelectedChats)
+                        let extra = forwardManualInput
                             .split(separator: ",")
                             .map { $0.trimmingCharacters(in: .whitespaces) }
                             .filter { !$0.isEmpty }
-                        Task { await client.forwardMessage(msg, toChats: targets) }
-                        forwardTargetMessage = nil
-                        forwardToInput = ""
+                        for e in extra where !targets.contains(e) {
+                            targets.append(e)
+                        }
+                        let msgs = forwardTargetMessages
+                        showForwardSheet = false
+                        forwardTargetMessages = []
+                        selectedMessageIds.removeAll()
+                        isMultiSelectMode = false
+                        Task {
+                            for m in msgs {
+                                await client.forwardMessage(m, toChats: targets)
+                            }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(WeChatTheme.green)
+                    .disabled(forwardSelectedChats.isEmpty && forwardManualInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .padding(20)
-            .frame(width: 380)
+            .frame(width: 400)
         }
         .sheet(isPresented: Binding(
             get: { lightboxImage != nil },
@@ -737,6 +987,10 @@ struct MessageBubbleRow: View {
     let chatName: String
     @ObservedObject var client: WeChatRelayClient
     @ObservedObject var audioPlayer: AudioPlaybackController
+    var isSelectMode: Bool = false
+    var isSelected: Bool = false
+    var onToggleSelect: () -> Void = {}
+    var onEnterSelectMode: () -> Void = {}
     let onQuote: () -> Void
     let onForward: () -> Void
     let onFavorite: () -> Void
@@ -745,6 +999,8 @@ struct MessageBubbleRow: View {
     let onOpenImage: (NSImage) -> Void
     let onRecall: () -> Void
     let onDelete: () -> Void
+    @State private var isOpeningLink = false
+    @State private var expandForwarded = false
 
     var body: some View {
         if msg.sender == "SYSTEM" {
@@ -767,6 +1023,16 @@ struct MessageBubbleRow: View {
                 }
 
                 HStack(alignment: .top, spacing: 8) {
+                    if isSelectMode {
+                        Button(action: onToggleSelect) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 16))
+                                .foregroundStyle(isSelected ? WeChatTheme.green : .secondary)
+                                .padding(.top, 8)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     if isSelf {
                         Spacer(minLength: 80)
                     } else {
@@ -789,9 +1055,21 @@ struct MessageBubbleRow: View {
                                 }
                                 Button("Quote") { onQuote() }
                                 Button("Forward...") { onForward() }
+                                Button("Select...") { onEnterSelectMode() }
                                 Button("Favorites") { onFavorite() }
                                 if msg.isVoiceMessage {
                                     Button("Convert to Text (转文字)") { onTranscribe() }
+                                }
+                                if msg.isLinkMessage {
+                                    Button("Open Link") {
+                                        Task {
+                                            isOpeningLink = true
+                                            defer { isOpeningLink = false }
+                                            if let url = await client.readChatLink(msg) {
+                                                NSWorkspace.shared.open(url)
+                                            }
+                                        }
+                                    }
                                 }
                                 Button("Save As...") { onDownloadMedia() }
                                 Divider()
@@ -800,6 +1078,40 @@ struct MessageBubbleRow: View {
                                 }
                                 Button("Delete", role: .destructive) { onDelete() }
                             }
+
+                        // Expandable merged forwarded messages
+                        if let fwd = msg.forwarded_messages, !fwd.isEmpty {
+                            DisclosureGroup(isExpanded: $expandForwarded) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(fwd) { sub in
+                                        HStack(alignment: .top, spacing: 6) {
+                                            Text((sub.sender_name ?? sub.sender) + ":")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                            Text(sub.text)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.primary)
+                                                .textSelection(.enabled)
+                                        }
+                                    }
+                                }
+                                .padding(.top, 4)
+                            } label: {
+                                Label("Chat History (\(fwd.count) messages)", systemImage: "doc.on.doc")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(WeChatTheme.linkBlue)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: 280, alignment: .leading)
+                            .background(WeChatTheme.surface)
+                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(WeChatTheme.divider, lineWidth: 1)
+                            )
+                            .padding(isSelf ? .trailing : .leading, 6)
+                        }
 
                         // Official quoted reply chip below bubble
                         if let qt = msg.quoted_text, !qt.isEmpty {
@@ -833,6 +1145,8 @@ struct MessageBubbleRow: View {
             imageOrStickerBubble(isSelf: isSelf)
         } else if msg.isFileMessage || msg.isVideoMessage {
             fileCardBubble(isSelf: isSelf)
+        } else if msg.isLinkMessage {
+            linkCardBubble(isSelf: isSelf)
         } else {
             Text(msg.text)
                 .font(.system(size: 13.5))
@@ -846,6 +1160,60 @@ struct MessageBubbleRow: View {
                         .fill(isSelf ? WeChatTheme.selfBubble : WeChatTheme.otherBubble)
                 )
         }
+    }
+
+    private func linkCardBubble(isSelf: Bool) -> some View {
+        Button {
+            Task {
+                isOpeningLink = true
+                defer { isOpeningLink = false }
+                if let url = await client.readChatLink(msg) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(msg.text)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                        Text(isOpeningLink ? "Opening link..." : "Click to open link")
+                            .font(.system(size: 11))
+                            .foregroundStyle(WeChatTheme.linkBlue)
+                    }
+                    Spacer(minLength: 4)
+                    if isOpeningLink {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "link.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(WeChatTheme.linkBlue.opacity(0.85))
+                    }
+                }
+                Divider()
+                HStack(spacing: 4) {
+                    Image(systemName: "safari")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text("WeChat Link")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(width: 256, alignment: .leading)
+            .background(WeChatTheme.surface)
+            .cornerRadius(6)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(WeChatTheme.divider, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .padding(isSelf ? .trailing : .leading, 6)
     }
 
     private func voiceBubble(isSelf: Bool) -> some View {

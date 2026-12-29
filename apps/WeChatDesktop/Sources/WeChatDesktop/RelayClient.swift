@@ -749,6 +749,29 @@ final class WeChatRelayClient: ObservableObject {
         }
     }
 
+    func readChatLink(_ msg: ChatMessage) async -> URL? {
+        // Fast path: direct URL inside message text
+        if let range = msg.text.range(of: #"https?://[^\s]+"#, options: .regularExpression),
+           let url = URL(string: String(msg.text[range])) {
+            return url
+        }
+        guard let chat = activeChat else { return nil }
+        let res = await invoke(tool: "read_chat_link", args: [
+            "chat_name": chat,
+            "query": String(msg.text.prefix(40))
+        ])
+        if let primary = res["primary_url"] as? String, let url = URL(string: primary) {
+            return url
+        }
+        if let urls = res["urls"] as? [String], let first = urls.first, let url = URL(string: first) {
+            return url
+        }
+        if res["ok"] as? Bool != true {
+            lastError = res["error"] as? String ?? "Could not extract link URL"
+        }
+        return nil
+    }
+
     func recallMessage(_ msg: ChatMessage) async {
         guard let chat = activeChat else { return }
         let res = await invoke(tool: "recall_message", args: [
