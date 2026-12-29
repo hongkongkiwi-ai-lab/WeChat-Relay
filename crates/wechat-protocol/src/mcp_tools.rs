@@ -14,7 +14,23 @@ fn tool(name: &str, description: &str, schema: Value, read_only: bool, destructi
     })
 }
 
-/// Complete MCP tool catalog (all 31 tools).
+/// Supported MCP protocol versions, ordered newest to oldest.
+pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Negotiate the MCP protocol version with the client per spec.
+/// Echoes the client's requested version if supported; otherwise falls back to `2025-03-26`.
+pub fn negotiate_mcp_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested {
+        for &supported in SUPPORTED_MCP_PROTOCOL_VERSIONS {
+            if req == supported {
+                return supported;
+            }
+        }
+    }
+    "2025-03-26"
+}
+
+/// Complete MCP tool catalog (31 live GUI tools + 3 instant SQLite cache tools = 34 tools).
 pub fn all_mcp_tools() -> Vec<Value> {
     vec![
         // ── Diagnostics & Multi-Instance ──
@@ -537,5 +553,379 @@ pub fn all_mcp_tools() -> Vec<Value> {
             false,
             false,
         ),
+        // ── Instant SQLite Cache Tools (Zero GUI Disruption / Works While Locked) ──
+        tool(
+            "list_cached_chats",
+            "Instantly list recently cached WeChat sidebar chats from the local SQLite cache (<5ms, zero GUI interaction, works even when the Mac screen is locked).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "description": "Optional WeChat PID filter." },
+                    "unread_only": { "type": "boolean", "default": false, "description": "If true, return only chats marked unread in the cache." },
+                    "limit": { "type": "integer", "default": 50, "description": "Maximum number of cached chats to return." }
+                }
+            }),
+            true,
+            false,
+        ),
+        tool(
+            "get_cached_messages",
+            "Instantly fetch cached message history for a chat from the local SQLite cache (<5ms, zero GUI interaction, works even when the Mac screen is locked).",
+            json!({
+                "type": "object",
+                "required": ["chat_name"],
+                "properties": {
+                    "chat_name": { "type": "string", "description": "Exact chat or group name." },
+                    "limit": { "type": "integer", "default": 50, "description": "Maximum number of messages to return." },
+                    "offset": { "type": "integer", "default": 0, "description": "Pagination offset from most recent message." },
+                    "pid": { "type": "integer", "description": "Optional WeChat PID filter." }
+                }
+            }),
+            true,
+            false,
+        ),
+        tool(
+            "search_cached_messages",
+            "Instantly search across all cached WeChat messages using SQLite FTS5 full-text + CJK substring search (<5ms, zero GUI interaction, works even when the Mac screen is locked).",
+            json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (supports English prefix matching and CJK substrings)." },
+                    "limit": { "type": "integer", "default": 30, "description": "Maximum number of hits to return." },
+                    "pid": { "type": "integer", "description": "Optional WeChat PID filter." }
+                }
+            }),
+            true,
+            false,
+        ),
     ]
+}
+
+/// Static MCP resources exposed by both `wechat-mcp` and `wechat-relay /mcp`.
+pub fn all_mcp_resources() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "wechat://status",
+            "name": "WeChat Relay Status",
+            "description": "Live health, protocol version, cache stats, and running WeChat instances.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "wechat://chats",
+            "name": "Cached WeChat Chats",
+            "description": "Recently cached WeChat sidebar chats with unread counts, timestamps, and message previews (zero GUI interaction).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "wechat://cache/stats",
+            "name": "WeChat SQLite Cache Stats",
+            "description": "SQLite FTS5 cache database path, total cached chats, and total cached messages.",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+/// Parameterized MCP resource templates exposed by both `wechat-mcp` and `wechat-relay /mcp`.
+pub fn all_mcp_resource_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "uriTemplate": "wechat://chats/{chat_name}/messages",
+            "name": "Cached Chat Messages",
+            "description": "Chronological cached message history for a specific WeChat chat or group (URL-encode chat_name if it contains spaces or '/').",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "wechat://search/{query}",
+            "name": "Cached Message Search",
+            "description": "Instant SQLite FTS5 + CJK substring search results across all cached WeChat messages.",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+/// Built-in MCP prompts for common WeChat workflows.
+pub fn all_mcp_prompts() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "triage_unread",
+            "description": "Scan unread WeChat chats, summarize urgent items by priority, and draft suggested replies without sending anything until confirmed.",
+            "arguments": [
+                {
+                    "name": "limit",
+                    "description": "Max unread chats to inspect (default: 10).",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "summarize_chat",
+            "description": "Fetch recent messages from a specific WeChat chat or group and produce a concise summary with key decisions and action items.",
+            "arguments": [
+                {
+                    "name": "chat_name",
+                    "description": "Exact WeChat contact or group name.",
+                    "required": true
+                },
+                {
+                    "name": "limit",
+                    "description": "Number of recent messages to summarize (default: 30).",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "search_and_answer",
+            "description": "Search WeChat message history (cached first, then live if needed) to answer a question with exact quotes and timestamps.",
+            "arguments": [
+                {
+                    "name": "question",
+                    "description": "Question to answer from WeChat history.",
+                    "required": true
+                },
+                {
+                    "name": "chat_name",
+                    "description": "Optional specific chat to scope the search to.",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "draft_reply",
+            "description": "Read the latest messages in a WeChat chat and draft a natural reply matching the conversation's language and tone (does not send automatically).",
+            "arguments": [
+                {
+                    "name": "chat_name",
+                    "description": "Exact WeChat contact or group name.",
+                    "required": true
+                },
+                {
+                    "name": "intent",
+                    "description": "What you want to communicate in the reply.",
+                    "required": true
+                }
+            ]
+        }),
+    ]
+}
+
+/// Render a built-in MCP prompt by name and arguments.
+pub fn render_mcp_prompt(name: &str, arguments: &Value) -> Option<Value> {
+    match name {
+        "triage_unread" => {
+            let limit = arguments
+                .get("limit")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
+                .unwrap_or(10);
+            Some(json!({
+                "description": "Triage unread WeChat conversations and draft replies safely.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Please triage my unread WeChat messages:\n\
+                                 1. First call `list_cached_chats` with `unread_only: true` (or `list_recent_chats` with `unread_only: true, limit: {limit}` if the cache is empty).\n\
+                                 2. For each unread chat, read the latest messages (`get_cached_messages`, falling back to `fetch_messages_by_chat` if needed).\n\
+                                 3. Group them by priority (Urgent / Action Needed / FYI) with a 1-2 sentence summary per chat.\n\
+                                 4. Draft suggested replies where appropriate, but DO NOT call `reply_to_messages_by_chat` until I explicitly approve."
+                            )
+                        }
+                    }
+                ]
+            }))
+        }
+        "summarize_chat" => {
+            let chat_name = arguments
+                .get("chat_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<chat_name>");
+            let limit = arguments
+                .get("limit")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
+                .unwrap_or(30);
+            Some(json!({
+                "description": format!("Summarize recent WeChat messages in '{}'.", chat_name),
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Please summarize the WeChat conversation '{chat_name}':\n\
+                                 1. Call `get_cached_messages` for `chat_name: \"{chat_name}\", limit: {limit}` (and call `fetch_messages_by_chat` if more recent live messages are needed).\n\
+                                 2. Provide: (a) TL;DR summary, (b) Key decisions/facts, (c) Open questions or action items with owners."
+                            )
+                        }
+                    }
+                ]
+            }))
+        }
+        "search_and_answer" => {
+            let question = arguments
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<question>");
+            let scope = arguments
+                .get("chat_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|c| format!(" focusing on chat '{c}'"))
+                .unwrap_or_default();
+            Some(json!({
+                "description": "Search WeChat history and answer with citations.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Answer this question using my WeChat history{scope}: {question}\n\
+                                 1. Start with `search_cached_messages` using key terms from the question.\n\
+                                 2. If cached results are insufficient, call `search_chat_messages` or `search_chat_history`.\n\
+                                 3. Cite the chat name, sender, and timestamp for each relevant message."
+                            )
+                        }
+                    }
+                ]
+            }))
+        }
+        "draft_reply" => {
+            let chat_name = arguments
+                .get("chat_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<chat_name>");
+            let intent = arguments
+                .get("intent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<intent>");
+            Some(json!({
+                "description": format!("Draft a contextual reply for '{}'.", chat_name),
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": format!(
+                                "Draft a WeChat reply for '{chat_name}' with this intent: {intent}\n\
+                                 1. Read the last 15 messages via `get_cached_messages` (or `fetch_messages_by_chat` if not cached).\n\
+                                 2. Match the conversation's language (English/Chinese/mixed) and casual/formal tone.\n\
+                                 3. Show me the drafted message(s) first and DO NOT send until I confirm."
+                            )
+                        }
+                    }
+                ]
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Build an MCP `tools/call` result object with text JSON, structuredContent,
+/// and an optional native MCP `image` content block when the response references
+/// a readable local image file (<= 4 MiB).
+pub fn build_mcp_tool_result(tool_resp: &crate::ToolResponse) -> Value {
+    let text = serde_json::to_string_pretty(tool_resp).unwrap_or_default();
+    let mut content = vec![json!({ "type": "text", "text": text })];
+
+    if tool_resp.ok {
+        if let Some((mime, b64)) = extract_inline_image(&tool_resp.fields) {
+            content.push(json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": mime
+            }));
+        }
+    }
+
+    let mut result = json!({
+        "content": content,
+        "isError": !tool_resp.ok
+    });
+    if let Ok(structured) = serde_json::to_value(tool_resp) {
+        result["structuredContent"] = structured;
+    }
+    result
+}
+
+/// Minimal percent-decoder for `wechat://chats/{chat_name}/messages` URIs.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_inline_image(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, String)> {
+    const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+    let candidate_keys = ["file_path", "saved_path", "path", "image_path", "local_path"];
+    for key in candidate_keys {
+        if let Some(p) = fields.get(key).and_then(|v| v.as_str()) {
+            let lower = p.to_ascii_lowercase();
+            let mime = if lower.ends_with(".png") {
+                "image/png"
+            } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                "image/jpeg"
+            } else if lower.ends_with(".gif") {
+                "image/gif"
+            } else if lower.ends_with(".webp") {
+                "image/webp"
+            } else {
+                continue;
+            };
+            let meta = std::fs::metadata(p).ok()?;
+            if meta.len() == 0 || meta.len() > MAX_INLINE_IMAGE_BYTES {
+                return None;
+            }
+            let bytes = std::fs::read(p).ok()?;
+            return Some((mime, encode_base64(&bytes)));
+        }
+    }
+    None
+}
+
+/// Zero-dependency RFC 4648 standard base64 encoder.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

@@ -1029,8 +1029,9 @@ struct SettingsTabView: View {
 
             Form {
                 Section("WeChat Relay Connection (LAN · Tailscale · Cloudflare Tunnel)") {
-                    TextField("Relay Server URL", text: $client.relayURL, prompt: Text("http://127.0.0.1:8765 or https://wechat.example.com"))
+                    TextField("Relay Server URL", text: $client.relayURL, prompt: Text("https://127.0.0.1:8765 or https://wechat.example.com"))
                     SecureField("Bearer Token (recommended for LAN/Tunnel)", text: $client.token)
+                    TextField("Pinned TLS SHA-256 Fingerprint (optional, for self-signed https://)", text: $client.tlsPinnedFingerprint, prompt: Text("AA:BB:CC:... (leave empty for standard CA / Cloudflare)"))
                     HStack {
                         Circle()
                             .fill(client.isConnected ? WeChatTheme.green : WeChatTheme.badgeRed)

@@ -1,5 +1,6 @@
 mod cache;
 mod sync;
+mod tls;
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -74,6 +75,18 @@ struct Args {
     /// Optional public tunnel/reverse-proxy URL (e.g. https://wechat.example.com) advertised in /health
     #[arg(long, env = "WECHAT_RELAY_PUBLIC_URL")]
     public_url: Option<String>,
+
+    /// Enable native TLS 1.3 encryption (https:// and wss://). Auto-generates a persisted self-signed cert if --tls-cert/--tls-key are omitted
+    #[arg(long, env = "WECHAT_RELAY_TLS", default_value_t = false)]
+    tls: bool,
+
+    /// Path to PEM TLS certificate (used with --tls-key; implies --tls)
+    #[arg(long, env = "WECHAT_RELAY_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to PEM TLS private key (used with --tls-cert; implies --tls)
+    #[arg(long, env = "WECHAT_RELAY_TLS_KEY")]
+    tls_key: Option<PathBuf>,
 }
 
 struct AppState {
@@ -87,6 +100,9 @@ struct AppState {
     started_at: Instant,
     heartbeat_secs: u64,
     public_url: Option<String>,
+    tls_enabled: bool,
+    tls_fingerprint_sha256: Option<String>,
+    auth_limiter: tls::AuthRateLimiter,
     last_http_activity: AtomicU64,
     mcp_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
 }
@@ -171,6 +187,48 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn extract_client_key(headers: &HeaderMap) -> String {
+    for hdr in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+        if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+            if let Some(first) = val
+                .split(',')
+                .next()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return first.to_string();
+            }
+        }
+    }
+    "direct".to_string()
+}
+
+fn check_auth_rate_limited(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), StatusCode> {
+    if state.token.is_none() {
+        return Ok(());
+    }
+    let client_key = extract_client_key(headers);
+    if state.auth_limiter.check_locked(&client_key).is_some() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if check_auth(&state.token, headers, query_token) {
+        state.auth_limiter.record_success(&client_key);
+        Ok(())
+    } else {
+        if state.auth_limiter.record_failure(&client_key) {
+            warn!(
+                "Auth rate limit triggered: temporarily locked out client '{}'",
+                client_key
+            );
+        }
+        Err(StatusCode::UNAUTHORIZED)
+    }
 }
 
 fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Option<&str>) -> bool {
@@ -334,6 +392,33 @@ async fn main() {
     let cache = RelayCache::open(&db_path).expect("Failed to open SQLite relay cache");
     info!("SQLite cache initialized at {}", db_path.display());
 
+    let (lan_ip, tailscale_ip) = detect_network_ips();
+    let tls_requested = args.tls || args.tls_cert.is_some() || args.tls_key.is_some();
+    let loaded_tls = if tls_requested {
+        let mut extra_ips = Vec::new();
+        if let Some(ip) = lan_ip.as_deref().and_then(|s| s.parse().ok()) {
+            extra_ips.push(ip);
+        }
+        if let Some(ip) = tailscale_ip.as_deref().and_then(|s| s.parse().ok()) {
+            extra_ips.push(ip);
+        }
+        match tls::load_or_generate_tls(
+            args.tls_cert.clone(),
+            args.tls_key.clone(),
+            &extra_ips,
+            &host_name,
+        )
+        .await
+        {
+            Ok(t) => Some(t),
+            Err(e) => {
+                panic!("Failed to initialize TLS: {}", e);
+            }
+        }
+    } else {
+        None
+    };
+
     let state = Arc::new(AppState {
         engine: engine.clone(),
         cache,
@@ -345,6 +430,13 @@ async fn main() {
         started_at: Instant::now(),
         heartbeat_secs,
         public_url: args.public_url.clone(),
+        tls_enabled: loaded_tls.is_some(),
+        tls_fingerprint_sha256: loaded_tls.as_ref().map(|t| t.fingerprint_sha256.clone()),
+        auth_limiter: tls::AuthRateLimiter::new(
+            10,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ),
         last_http_activity: AtomicU64::new(0),
         mcp_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
     });
@@ -602,41 +694,86 @@ async fn main() {
         .layer(cors)
         .with_state(state);
 
-    let (lan_ip, tailscale_ip) = detect_network_ips();
+    let tls_enabled_flag = loaded_tls.is_some();
+    let app = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let mut resp = next.run(req).await;
+            let hdrs = resp.headers_mut();
+            hdrs.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            hdrs.insert(
+                HeaderName::from_static("x-frame-options"),
+                HeaderValue::from_static("DENY"),
+            );
+            hdrs.insert(
+                HeaderName::from_static("referrer-policy"),
+                HeaderValue::from_static("no-referrer"),
+            );
+            if tls_enabled_flag {
+                hdrs.insert(
+                    header::STRICT_TRANSPORT_SECURITY,
+                    HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+                );
+            }
+            resp
+        },
+    ));
+
     let port = args.bind.port();
+    let scheme = if loaded_tls.is_some() { "https" } else { "http" };
     info!(
-        "wechat-relay v{} (protocol v{}) listening on http://{} (heartbeat: {}s)",
+        "wechat-relay v{} (protocol v{}) listening on {}://{} (heartbeat: {}s, tls: {})",
         env!("CARGO_PKG_VERSION"),
         RELAY_PROTOCOL_VERSION,
+        scheme,
         args.bind,
-        heartbeat_secs
+        heartbeat_secs,
+        loaded_tls.is_some()
     );
+    if let Some(ref t) = loaded_tls {
+        info!(
+            "  TLS 1.3 ENABLED ({}, cert: {})",
+            if t.self_signed { "self-signed" } else { "custom CA" },
+            t.cert_path.display()
+        );
+        info!("  TLS SHA-256 Fingerprint: {}", t.fingerprint_sha256);
+    }
     if !args.bind.ip().is_loopback() {
         if let Some(ip) = lan_ip {
-            info!("  LAN URL:       http://{}:{} (Web UI / WS / MCP)", ip, port);
+            info!("  LAN URL:       {}://{}:{} (Web UI / WS / MCP)", scheme, ip, port);
         }
         if let Some(ts) = tailscale_ip {
-            info!("  Tailscale URL: http://{}:{} (MagicDNS / Tailnet)", ts, port);
+            info!("  Tailscale URL: {}://{}:{} (MagicDNS / Tailnet)", scheme, ts, port);
         }
     }
     if let Some(ref pub_url) = args.public_url {
         info!("  Public URL:    {}", pub_url);
     } else {
         info!(
-            "  Cloudflare Tunnel: cloudflared tunnel --url http://127.0.0.1:{}",
+            "  Cloudflare Tunnel: cloudflared tunnel --url {}://127.0.0.1:{}",
+            scheme,
             port
         );
     }
     if args.token.is_some() {
-        info!("Bearer / X-Relay-Token authentication is ENABLED");
+        info!("Bearer / X-Relay-Token authentication is ENABLED (brute-force rate limiting active)");
     } else if !args.bind.ip().is_loopback() {
         warn!("Listening on non-loopback address WITHOUT --token! Set --token for LAN/Tailscale/Cloudflare Tunnel.");
     }
 
-    let listener = tokio::net::TcpListener::bind(args.bind)
-        .await
-        .expect("Failed to bind relay address");
-    axum::serve(listener, app).await.expect("Relay server error");
+    if let Some(t) = loaded_tls {
+        axum_server::bind_rustls(args.bind, t.config)
+            .serve(app.into_make_service())
+            .await
+            .expect("TLS relay server error");
+    } else {
+        let listener = tokio::net::TcpListener::bind(args.bind)
+            .await
+            .expect("Failed to bind relay address");
+        axum::serve(listener, app).await.expect("Relay server error");
+    }
 }
 
 async fn serve_desktop_ui() -> Html<&'static str> {
@@ -663,6 +800,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "heartbeat_secs": state.heartbeat_secs,
             "uptime_secs": state.started_at.elapsed().as_secs(),
             "auth_required": state.token.is_some(),
+            "tls_enabled": state.tls_enabled,
+            "tls_fingerprint_sha256": state.tls_fingerprint_sha256,
             "public_url": state.public_url,
             "timestamp": Utc::now(),
         })),
@@ -1564,27 +1703,14 @@ async fn serve_local_file(path: &Path) -> Response {
 // Direct MCP Streamable HTTP JSON-RPC Endpoint (/mcp)
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn mcp_http_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
-    Json(req): Json<Value>,
-) -> Response {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": req.get("id").cloned().unwrap_or(Value::Null),
-                "error": {"code": -32001, "message": "Unauthorized"}
-            })),
-        )
-            .into_response();
-    }
-
-    // JSON-RPC notifications (e.g. notifications/initialized) omit `id` and expect 202 Accepted
+async fn handle_mcp_single_request(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    req: &Value,
+) -> (Option<Value>, Option<String>) {
+    // JSON-RPC notifications (e.g. notifications/initialized) omit `id` and expect no response body
     let Some(id) = req.get("id").cloned() else {
-        return StatusCode::ACCEPTED.into_response();
+        return (None, None);
     };
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -1599,14 +1725,20 @@ async fn mcp_http_handler(
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(sid.clone());
             new_session_id = Some(sid);
+            let requested_ver = params.get("protocolVersion").and_then(|v| v.as_str());
+            let negotiated = wechat_protocol::negotiate_mcp_protocol_version(requested_ver);
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
                     "serverInfo": { "name": "wechat-relay-mcp", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "WeChat Relay Streamable HTTP MCP endpoint. All 31 WeChat tools are available over HTTP."
+                    "instructions": "WeChat Relay Streamable HTTP MCP endpoint. Supports all 31 live WeChat tools, 3 instant SQLite cache tools (list_cached_chats, get_cached_messages, search_cached_messages), MCP resources (wechat://...), and workflow prompts."
                 }
             })
         }
@@ -1618,35 +1750,101 @@ async fn mcp_http_handler(
                 "tools": wechat_protocol::all_mcp_tools()
             }
         }),
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": wechat_protocol::all_mcp_resources()
+            }
+        }),
+        "resources/templates/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resourceTemplates": wechat_protocol::all_mcp_resource_templates()
+            }
+        }),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            match read_mcp_resource(state, uri).await {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": text
+                        }]
+                    }
+                }),
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32002, "message": msg }
+                }),
+            }
+        }
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": wechat_protocol::all_mcp_prompts()
+            }
+        }),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match wechat_protocol::render_mcp_prompt(name, &args) {
+                Some(rendered) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": rendered
+                }),
+                None => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("Unknown prompt: {}", name) }
+                }),
+            }
+        }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let tagged = json!({ "tool": tool_name, "args": arguments });
-            match serde_json::from_value::<WeChatCommand>(tagged) {
-                Ok(cmd) => {
-                    touch_http_activity(&state);
-                    let req_id = Uuid::new_v4().to_string();
-                    let idem_key = headers
-                        .get("idempotency-key")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let tool_resp = execute_and_broadcast(&state, req_id, idem_key, cmd).await;
-                    let text = serde_json::to_string_pretty(&tool_resp).unwrap_or_default();
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": !tool_resp.ok
-                        }
-                    })
-                }
-                Err(e) => json!({
+            touch_http_activity(state);
+
+            // Instant zero-GUI SQLite cache tools
+            if let Some(cache_resp) = execute_cache_mcp_tool(state, tool_name, &arguments) {
+                let result_val = wechat_protocol::build_mcp_tool_result(&cache_resp);
+                json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32602, "message": format!("Invalid arguments for '{}': {}", tool_name, e) }
-                }),
+                    "result": result_val
+                })
+            } else {
+                let tagged = json!({ "tool": tool_name, "args": arguments });
+                match serde_json::from_value::<WeChatCommand>(tagged) {
+                    Ok(cmd) => {
+                        let req_id = Uuid::new_v4().to_string();
+                        let idem_key = headers
+                            .get("idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let tool_resp = execute_and_broadcast(state, req_id, idem_key, cmd).await;
+                        let result_val = wechat_protocol::build_mcp_tool_result(&tool_resp);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result_val
+                        })
+                    }
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("Invalid arguments for '{}': {}", tool_name, e) }
+                    }),
+                }
             }
         }
         other => json!({
@@ -1656,7 +1854,228 @@ async fn mcp_http_handler(
         }),
     };
 
-    let mut response = (StatusCode::OK, Json(resp)).into_response();
+    (Some(resp), new_session_id)
+}
+
+fn execute_cache_mcp_tool(
+    state: &AppState,
+    tool_name: &str,
+    arguments: &Value,
+) -> Option<ToolResponse> {
+    match tool_name {
+        "list_cached_chats" => {
+            let pid = arguments.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let unread_only = arguments
+                .get("unread_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            match state.cache.get_chats(pid) {
+                Ok(mut chats) => {
+                    if unread_only {
+                        chats.retain(|c| c.unread || c.unread_count.unwrap_or(0) > 0);
+                    }
+                    chats.truncate(limit);
+                    Some(ToolResponse::ok_value(json!({
+                        "source": "sqlite_cache",
+                        "count": chats.len(),
+                        "chats": chats,
+                    })))
+                }
+                Err(e) => Some(ToolResponse::err("cache_error", e.to_string())),
+            }
+        }
+        "get_cached_messages" => {
+            let chat_name = match arguments.get("chat_name").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => {
+                    return Some(ToolResponse::err(
+                        "invalid_arguments",
+                        "Missing required 'chat_name' string",
+                    ))
+                }
+            };
+            let pid = arguments.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let limit = arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            let offset = arguments
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            match state.cache.get_messages(pid, chat_name, limit, offset) {
+                Ok(messages) => Some(ToolResponse::ok_value(json!({
+                    "source": "sqlite_cache",
+                    "chat_name": chat_name,
+                    "count": messages.len(),
+                    "messages": messages,
+                }))),
+                Err(e) => Some(ToolResponse::err("cache_error", e.to_string())),
+            }
+        }
+        "search_cached_messages" => {
+            let query = match arguments.get("query").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => {
+                    return Some(ToolResponse::err(
+                        "invalid_arguments",
+                        "Missing required 'query' string",
+                    ))
+                }
+            };
+            let pid = arguments.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let limit = arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30) as usize;
+            match state.cache.search_messages(pid, query, limit) {
+                Ok(hits) => Some(ToolResponse::ok_value(json!({
+                    "source": "sqlite_cache",
+                    "query": query,
+                    "count": hits.len(),
+                    "hits": hits,
+                }))),
+                Err(e) => Some(ToolResponse::err("cache_error", e.to_string())),
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn read_mcp_resource(state: &Arc<AppState>, uri: &str) -> Result<String, String> {
+    if uri == "wechat://status" {
+        let stats = state.cache.stats().ok();
+        let payload = json!({
+            "service": "wechat-relay",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": RELAY_PROTOCOL_VERSION,
+            "host": state.host_name,
+            "tls_enabled": state.tls_enabled,
+            "latest_seq": state.event_log.latest_seq(),
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+            "cache": stats,
+        });
+        return serde_json::to_string_pretty(&payload).map_err(|e| e.to_string());
+    }
+    if uri == "wechat://chats" {
+        let chats = state.cache.get_chats(None).map_err(|e| e.to_string())?;
+        return serde_json::to_string_pretty(&json!({ "count": chats.len(), "chats": chats }))
+            .map_err(|e| e.to_string());
+    }
+    if uri == "wechat://cache/stats" {
+        let stats = state.cache.stats().map_err(|e| e.to_string())?;
+        return serde_json::to_string_pretty(&stats).map_err(|e| e.to_string());
+    }
+    if let Some(rest) = uri.strip_prefix("wechat://chats/") {
+        if let Some(encoded_name) = rest.strip_suffix("/messages") {
+            let chat_name = wechat_protocol::percent_decode(encoded_name);
+            let messages = state
+                .cache
+                .get_messages(None, &chat_name, 100, 0)
+                .map_err(|e| e.to_string())?;
+            return serde_json::to_string_pretty(&json!({
+                "chat_name": chat_name,
+                "count": messages.len(),
+                "messages": messages,
+            }))
+            .map_err(|e| e.to_string());
+        }
+    }
+    if let Some(encoded_q) = uri.strip_prefix("wechat://search/") {
+        let query = wechat_protocol::percent_decode(encoded_q);
+        let hits = state
+            .cache
+            .search_messages(None, &query, 50)
+            .map_err(|e| e.to_string())?;
+        return serde_json::to_string_pretty(&json!({
+            "query": query,
+            "count": hits.len(),
+            "hits": hits,
+        }))
+        .map_err(|e| e.to_string());
+    }
+    Err(format!("Unknown WeChat MCP resource URI: {}", uri))
+}
+
+async fn mcp_http_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    Json(payload): Json<Value>,
+) -> Response {
+    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        return (
+            code,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                "error": {
+                    "code": if code == StatusCode::TOO_MANY_REQUESTS { -32003 } else { -32001 },
+                    "message": if code == StatusCode::TOO_MANY_REQUESTS { "Too many failed auth attempts; try again later" } else { "Unauthorized" }
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    // Validate existing Mcp-Session-Id if present and not an initialize request
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        let is_init = payload
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(|m| m == "initialize")
+            .unwrap_or(false);
+        if !is_init {
+            let valid = state
+                .mcp_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(sid);
+            if !valid {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32004, "message": "Unknown or expired MCP session; call initialize again." }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // Support JSON-RPC 2.0 batching (array of requests) as well as single request objects
+    let (body_opt, new_session_id) = if let Some(arr) = payload.as_array() {
+        let mut responses = Vec::new();
+        let mut init_sid = None;
+        for item in arr {
+            let (resp_opt, sid) = handle_mcp_single_request(&state, &headers, item).await;
+            if sid.is_some() {
+                init_sid = sid;
+            }
+            if let Some(r) = resp_opt {
+                responses.push(r);
+            }
+        }
+        if responses.is_empty() {
+            (None, init_sid)
+        } else {
+            (Some(Value::Array(responses)), init_sid)
+        }
+    } else {
+        handle_mcp_single_request(&state, &headers, &payload).await
+    };
+
+    let mut response = match body_opt {
+        Some(body) => (StatusCode::OK, Json(body)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    };
+
     let session_hdr = new_session_id.or_else(|| {
         headers
             .get("mcp-session-id")
@@ -1678,8 +2097,8 @@ async fn mcp_sse_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
         let valid = state

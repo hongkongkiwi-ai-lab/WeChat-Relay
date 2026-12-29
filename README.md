@@ -28,11 +28,12 @@ Native Rust rewrite & expansion of WeChat automation for macOS, plus a **2-way M
 |---|---|---|
 | `crates/wechat-protocol` | Rust lib | Shared 2-way wire protocol: 31 `WeChatCommand` RPCs (all PID-aware), `RelayEvent` (`NewMessages`, `UnreadUpdate`, `StatusChanged`, etc.), `WsClientMessage`/`WsServerMessage`, `ToolResponse` |
 | `crates/wechat-core` | Rust + Obj-C lib | Native macOS WeChat engine (Vision OCR, `CGEventPostToPid`, `SLPSPostEventRecordTo`, AX, `FairGuiLock`, per-PID unread baselines, all 31 ops) |
-| `crates/wechat-relay` | Rust bin (`wechat-relay`) | 2-way HTTP + WebSocket relay server with **SQLite message & chat cache** (`~/Library/Application Support/WeChatRelay/cache.db`), live active-chat message push, multi-instance PID routing & WS subscription filtering, `POST /api/v1/media/upload`, `GET /api/v1/media/{id}`, `POST /mcp` Streamable HTTP MCP, and Web UI |
-| `crates/wechat-mcp` | Rust bin (`wechat-mcp`) | Stdio JSON-RPC 2.0 MCP server exposing all **31 tools** (local macOS or remote `--relay http://<host>:8765`, optional `--pid <PID>` / `WECHAT_PID`) |
-| `apps/WeChatDesktop` | **Swift 5.9 / SwiftUI macOS 14+** | Native macOS **WeChat 4.x Desktop Clone** matching the official macOS WeChat interface: 60pt dark icon rail, adaptive Light/Dark `#07C160`/`#95EC69` theme, pointed chat bubbles, inline `AVAudioPlayer` voice playback, inline image/sticker rendering & lightbox, slide-over Chat Info drawer with Mute/Sticky toggles, 2-pane Contacts profile cards, Moments cover banner & inline commenting, categorized Favorites, Instant SQLite + Live Search, Multi-Instance PID Switcher, Dock Badge & Native Notifications |
+| `crates/wechat-relay` | Rust bin (`wechat-relay`) | 2-way **TLS 1.3** HTTPS + WSS relay server with **Protocol v2** monotonic event replay/snapshot sync, **SQLite FTS5** cache (`~/Library/Application Support/WeChatRelay/cache.db`), brute-force auth rate limiter, `POST /api/v1/media/upload`, `GET /api/v1/media/{id}`, **Streamable HTTP MCP** (`/mcp` with 34 tools, resources, prompts, SSE `Last-Event-ID`), and built-in **Web Client UI** (`/` — responsive desktop & mobile browser client) |
+| `crates/wechat-mcp` | Rust bin (`wechat-mcp`) | Stdio JSON-RPC 2.0 MCP server (2025-06-18 / 2025-03-26 / 2024-11-05) exposing **34 tools** (31 live + 3 instant SQLite cache), **MCP Resources** (`wechat://status`, `wechat://chats`, `wechat://chats/{name}/messages`, `wechat://search/{query}`), **4 workflow Prompts**, inline image blocks, `--tls-ca` / `--print-config` |
+| `apps/WeChatDesktop` | **Swift 5.9 / SwiftUI macOS 14+** | Native macOS **WeChat 4.x Desktop Clone** matching the official macOS WeChat interface: 60pt dark icon rail, adaptive Light/Dark `#07C160`/`#95EC69` theme, pointed chat bubbles, inline `AVAudioPlayer` voice playback, inline image/sticker rendering & lightbox, slide-over Chat Info drawer, 2-pane Contacts, Moments, Favorites, Instant SQLite + Live Search, Multi-Instance PID Switcher, **TLS SHA-256 certificate pinning**, and Protocol v2 sync |
 | `scripts/bundle-desktop-app.sh` | Bash + Swift | Builds `dist/WeChatDesktop.app` with `Info.plist` (`NSMicrophoneUsageDescription`), generated `.icns` icon, ad-hoc codesign, and optional `--dmg` / `--install` |
-| `scripts/install-launchagent.sh` | Bash | Installs a macOS LaunchAgent (`com.hongkongkiwi.wechat-relay`) so `wechat-relay` runs automatically on login |
+| `scripts/install-launchagent.sh` | Bash | Installs a macOS LaunchAgent (`com.hongkongkiwi.wechat-relay`) with `--bind`, `--token`, `--tls`, `--tls-cert/--tls-key`, `--public-url`, `--heartbeat-secs` |
+| `scripts/start-tunnel.sh` | Bash | One-command encrypted HTTPS/WSS tunnel via **Cloudflare Tunnel** (`cloudflared`) or **Tailscale Serve** |
 
 ## Quick Start
 
@@ -50,25 +51,34 @@ cargo build --release --workspace
 # Local only:
 ./target/release/wechat-relay
 
-# LAN / Tailscale (with bearer token & custom SQLite cache path):
-./target/release/wechat-relay --bind 0.0.0.0:8765 --token my-secret-token
+# Encrypted LAN / Tailscale with native TLS 1.3 (auto-generates self-signed ECDSA P-256 cert + prints SHA-256 fingerprint):
+./target/release/wechat-relay --bind 0.0.0.0:8765 --token my-secret-token --tls
 
-# Or install as a background macOS LaunchAgent:
-./scripts/install-launchagent.sh --bind 0.0.0.0:8765 --token my-secret-token
+# Or install as a background macOS LaunchAgent with TLS + Bearer auth:
+./scripts/install-launchagent.sh --bind 0.0.0.0:8765 --token my-secret-token --tls
 ```
 
-### 3. Launch the Native SwiftUI macOS WeChat Clone (on any Mac!)
-Open `/Applications/WeChatDesktop.app` (or `dist/WeChatDesktop.app`) and enter your Host Mac's Relay URL + Bearer Token in **Settings**, or launch via env vars:
+### 3. Launch the Native SwiftUI macOS WeChat Clone (or Built-in Web Client!)
+- **Native macOS App**: Open `/Applications/WeChatDesktop.app` and enter your Relay URL (`https://<host-mac>:8765`), Bearer Token, and (for self-signed LAN TLS) the SHA-256 fingerprint printed on startup.
+- **Built-in Web Client**: Open `https://<host-mac>:8765/` in any browser (Mac, Windows, Linux, iPad, iPhone) — full 2-way real-time WeChat Web UI served directly from `wechat-relay`.
+
+### 4. Connect MCP Clients (Claude Desktop, Claude Code, Cursor, Codex, Antigravity)
+Print ready-to-paste client configs for all major MCP clients:
 ```bash
-WECHAT_RELAY_URL="http://<host-mac>:8765" WECHAT_RELAY_TOKEN="my-secret-token" \
-  open dist/WeChatDesktop.app
+./target/release/wechat-mcp --relay https://<host-mac>:8765 --token my-secret-token --print-config
 ```
-
-### 4. Connect MCP Clients (Claude Code, Codex, Cursor, Antigravity)
 - **Local Stdio**: `./target/release/wechat-mcp`
-- **Remote Stdio via Relay**: `./target/release/wechat-mcp --relay http://<host-mac>:8765 --token my-secret-token`
-- **Pin to a Specific WeChat Instance**: add `--pid <PID>` (or `WECHAT_PID=<PID>`)
-- **Direct Streamable HTTP MCP**: `POST http://<host-mac>:8765/mcp` (with `Authorization: Bearer my-secret-token`)
+- **Remote Stdio over Encrypted TLS**: `./target/release/wechat-mcp --relay https://<host-mac>:8765 --token my-secret-token --tls-ca ~/Library/Application\ Support/WeChatRelay/tls/cert.pem`
+- **Direct Streamable HTTP MCP**: `POST https://<host-mac>:8765/mcp` (with `Authorization: Bearer <TOKEN>` and `X-Relay-Token: <TOKEN>`)
+
+### 5. Remote Access over Encrypted HTTPS (Cloudflare Tunnel or Tailscale Serve)
+```bash
+# Option A: Cloudflare Tunnel (works from anywhere over the internet, zero port forwarding)
+./scripts/start-tunnel.sh cloudflare 8765
+
+# Option B: Tailscale Serve (zero-config Let's Encrypt HTTPS on your private tailnet)
+./scripts/start-tunnel.sh tailscale 8765
+```
 
 ## Relay HTTP & WebSocket API
 - `GET /health` — Relay health & subscriber count

@@ -157,6 +157,24 @@ struct UploadResult: Codable {
     let error: String?
 }
 
+// MARK: - Optimistic Outgoing Message (Pending / Failed with Retry)
+
+enum OutgoingDeliveryStatus: Equatable {
+    case sending
+    case failed(String)
+}
+
+struct PendingOutgoingMessage: Identifiable, Equatable {
+    let id: String
+    let chatName: String
+    let text: String
+    let mentionUsers: [String]
+    let mentionAll: Bool
+    let quoteText: String?
+    var status: OutgoingDeliveryStatus
+    let createdAt: Date
+}
+
 // MARK: - Built-in WeChat Sticker / Emoji Presets
 
 struct WeChatEmojiPreset: Identifiable {

@@ -15,6 +15,7 @@ jobs:
   build-and-test:
     name: Build & Test (macOS Apple Silicon)
     runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -25,6 +26,14 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Cache SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: apps/WeChatDesktop/.build
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('apps/WeChatDesktop/Package.swift', 'apps/WeChatDesktop/Sources/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
 
       - name: Run Rust workspace tests
         run: cargo test --workspace

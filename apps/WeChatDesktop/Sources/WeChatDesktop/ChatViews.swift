@@ -386,69 +386,7 @@ struct ChatDetailView: View {
                         .frame(height: 1)
 
                     // Message Canvas
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 14) {
-                                // Load older messages link (just like official WeChat "View More Messages")
-                                Button {
-                                    Task { await client.loadMessages(chatName: chatName, appendOlder: true) }
-                                } label: {
-                                    Text("View More Messages")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(WeChatTheme.linkBlue)
-                                }
-                                .buttonStyle(.borderless)
-                                .padding(.top, 4)
-
-                                ForEach(client.messages) { msg in
-                                    MessageBubbleRow(
-                                        msg: msg,
-                                        chatName: chatName,
-                                        client: client,
-                                        audioPlayer: audioPlayer,
-                                        isSelectMode: isMultiSelectMode,
-                                        isSelected: selectedMessageIds.contains(msg.id),
-                                        onToggleSelect: {
-                                            if selectedMessageIds.contains(msg.id) {
-                                                selectedMessageIds.remove(msg.id)
-                                            } else {
-                                                selectedMessageIds.insert(msg.id)
-                                            }
-                                        },
-                                        onEnterSelectMode: {
-                                            isMultiSelectMode = true
-                                            selectedMessageIds.insert(msg.id)
-                                        },
-                                        onQuote: { client.quotedMessage = msg },
-                                        onForward: {
-                                            forwardTargetMessages = [msg]
-                                            forwardSelectedChats = []
-                                            forwardSearch = ""
-                                            forwardManualInput = ""
-                                            showForwardSheet = true
-                                        },
-                                        onFavorite: { Task { await client.favoriteMessage(msg) } },
-                                        onTranscribe: { Task { await client.transcribeVoice(message: msg) } },
-                                        onDownloadMedia: { Task { await downloadMediaForMessage(msg) } },
-                                        onOpenImage: { img in lightboxImage = img },
-                                        onRecall: { Task { await client.recallMessage(msg) } },
-                                        onDelete: { Task { await client.deleteMessage(msg) } }
-                                    )
-                                    .id(msg.id)
-                                }
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 12)
-                        }
-                        .background(WeChatTheme.chatCanvas)
-                        .onChange(of: client.messages.last?.id) { _, lastId in
-                            if let lastId {
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    proxy.scrollTo(lastId, anchor: .bottom)
-                                }
-                            }
-                        }
-                    }
+                    messageCanvasView(chatName: chatName)
                     .overlay(
                         RoundedRectangle(cornerRadius: 0)
                             .stroke(WeChatTheme.green, lineWidth: isDropTargeted ? 2.5 : 0)
@@ -973,6 +911,85 @@ struct ChatDetailView: View {
         return handled
     }
 
+    @ViewBuilder
+    private func messageCanvasView(chatName: String) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    Button {
+                        Task { await client.loadMessages(chatName: chatName, appendOlder: true) }
+                    } label: {
+                        Text("View More Messages")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(WeChatTheme.linkBlue)
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.top, 4)
+
+                    ForEach(client.messages) { msg in
+                        messageRowView(msg: msg, chatName: chatName)
+                            .id(msg.id)
+                    }
+
+                    ForEach(client.pendingMessages.filter { $0.chatName == chatName }) { pending in
+                        PendingMessageRow(
+                            pending: pending,
+                            onRetry: { Task { await client.retryPendingMessage(pending) } },
+                            onDismiss: { client.dismissPendingMessage(pending) }
+                        )
+                        .id(pending.id)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+            }
+            .background(WeChatTheme.chatCanvas)
+            .onChange(of: client.messages.last?.id) { _, lastId in
+                if let lastId {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(lastId, anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    private func messageRowView(msg: ChatMessage, chatName: String) -> some View {
+        MessageBubbleRow(
+            msg: msg,
+            chatName: chatName,
+            client: client,
+            audioPlayer: audioPlayer,
+            isSelectMode: isMultiSelectMode,
+            isSelected: selectedMessageIds.contains(msg.id),
+            onToggleSelect: {
+                if selectedMessageIds.contains(msg.id) {
+                    selectedMessageIds.remove(msg.id)
+                } else {
+                    selectedMessageIds.insert(msg.id)
+                }
+            },
+            onEnterSelectMode: {
+                isMultiSelectMode = true
+                selectedMessageIds.insert(msg.id)
+            },
+            onQuote: { client.quotedMessage = msg },
+            onForward: {
+                forwardTargetMessages = [msg]
+                forwardSelectedChats = []
+                forwardSearch = ""
+                forwardManualInput = ""
+                showForwardSheet = true
+            },
+            onFavorite: { Task { await client.favoriteMessage(msg) } },
+            onTranscribe: { Task { await client.transcribeVoice(message: msg) } },
+            onDownloadMedia: { Task { await downloadMediaForMessage(msg) } },
+            onOpenImage: { img in lightboxImage = img },
+            onRecall: { Task { await client.recallMessage(msg) } },
+            onDelete: { Task { await client.deleteMessage(msg) } }
+        )
+    }
+
     private func downloadMediaForMessage(_ msg: ChatMessage) async {
         guard let chat = client.activeChat else { return }
         if let localURL = await client.fetchAndCacheMedia(for: msg, chatName: chat),
@@ -1344,6 +1361,11 @@ struct MessageBubbleRow: View {
                 )
                 .onTapGesture {
                     Task { _ = await client.fetchAndCacheMedia(for: msg, chatName: chatName) }
+                }
+                .task(id: msg.id) {
+                    if client.cachedMediaImages[msg.id] == nil && !client.loadingMediaIds.contains(msg.id) {
+                        _ = await client.fetchAndCacheMedia(for: msg, chatName: chatName)
+                    }
                 }
             }
         }
@@ -1884,5 +1906,51 @@ struct QuickAddContactSheet: View {
         }
         .padding(20)
         .frame(width: 360)
+    }
+}
+
+private struct PendingMessageRow: View {
+    let pending: PendingOutgoingMessage
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    private var isSending: Bool { pending.status == .sending }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Spacer(minLength: 60)
+            switch pending.status {
+            case .sending:
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.7)
+            case .failed(let err):
+                HStack(spacing: 4) {
+                    Button(action: onRetry) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(WeChatTheme.badgeRed)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Send failed: \(err) — Click to retry")
+
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss failed message")
+                }
+            }
+            Text(pending.text)
+                .font(.system(size: 13.5))
+                .foregroundStyle(Color.black.opacity(0.88))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(WeChatTheme.selfBubble.opacity(isSending ? 0.72 : 0.9))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            WeChatAvatar(name: "Me", size: 34, cornerRadius: 4, customColor: WeChatTheme.green)
+        }
     }
 }

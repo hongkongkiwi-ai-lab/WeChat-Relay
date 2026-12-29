@@ -26,6 +26,20 @@ struct WeChatDesktopApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 740)
+
+        MenuBarExtra {
+            WeChatMenuBarPopover(client: client)
+        } label: {
+            let unread = client.totalUnread
+            HStack(spacing: 3) {
+                Image(systemName: client.isConnected ? "message.fill" : "message.badge.waveform")
+                if unread > 0 {
+                    Text(unread > 99 ? "99+" : "\(unread)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                }
+            }
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -144,31 +158,85 @@ struct RootWorkspaceView: View {
             .background(WeChatTheme.railBackground)
 
             // Main Content Area
-            Group {
-                switch selectedTab {
-                case .chats:
-                    HSplitView {
-                        ChatListSidebar(
-                            client: client,
-                            searchText: $chatSearch,
-                            selectedTab: $selectedTab
-                        )
-                        .frame(minWidth: 240, idealWidth: 268, maxWidth: 330)
-
-                        ChatDetailView(client: client)
-                            .frame(minWidth: 500)
+            VStack(spacing: 0) {
+                // Permissions / Connection Setup Banner
+                if let issue = client.permissionIssue {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                        Text(issue == "accessibility"
+                            ? "macOS Accessibility permission required for sending messages & clicking WeChat UI."
+                            : "macOS Screen Recording permission required for reading WeChat chats & avatars.")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Open System Settings") {
+                            client.openPrivacySettings(kind: issue)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(WeChatTheme.green)
+                        .controlSize(.small)
+                        Button("Retry") {
+                            client.permissionIssue = nil
+                            Task { await client.refreshChats() }
+                        }
+                        .controlSize(.small)
                     }
-                case .contacts:
-                    ContactsTabView(client: client, selectedTab: $selectedTab)
-                case .favorites:
-                    FavoritesTabView(client: client)
-                case .moments:
-                    MomentsTabView(client: client)
-                case .search:
-                    GlobalSearchTabView(client: client, selectedTab: $selectedTab)
-                case .settings:
-                    SettingsTabView(client: client)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.orange.opacity(0.14))
+                    Divider()
+                } else if !client.isConnected {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(WeChatTheme.badgeRed)
+                        Text(client.statusMessage)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Auto-Discover") {
+                            Task { _ = await client.discoverLocalRelay() }
+                        }
+                        .controlSize(.small)
+                        Button("Settings") {
+                            selectedTab = .settings
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(WeChatTheme.badgeRed.opacity(0.08))
+                    Divider()
                 }
+
+                Group {
+                    switch selectedTab {
+                    case .chats:
+                        HSplitView {
+                            ChatListSidebar(
+                                client: client,
+                                searchText: $chatSearch,
+                                selectedTab: $selectedTab
+                            )
+                            .frame(minWidth: 240, idealWidth: 268, maxWidth: 330)
+
+                            ChatDetailView(client: client)
+                                .frame(minWidth: 500)
+                        }
+                    case .contacts:
+                        ContactsTabView(client: client, selectedTab: $selectedTab)
+                    case .favorites:
+                        FavoritesTabView(client: client)
+                    case .moments:
+                        MomentsTabView(client: client)
+                    case .search:
+                        GlobalSearchTabView(client: client, selectedTab: $selectedTab)
+                    case .settings:
+                        SettingsTabView(client: client)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -212,5 +280,195 @@ struct RailButton: View {
         }
         .buttonStyle(.plain)
         .help(title)
+    }
+}
+
+// MARK: - macOS Menubar Extra Popover (Unread Chats + Inline Quick Reply)
+
+struct WeChatMenuBarPopover: View {
+    @ObservedObject var client: WeChatRelayClient
+    @State private var replyingChat: String? = nil
+    @State private var quickReplyText: String = ""
+    @State private var sendingReply: Bool = false
+    @State private var sentFeedback: String? = nil
+
+    private var prioritizedChats: [ChatSession] {
+        let unread = client.chats.filter { $0.unread || ($0.unread_count ?? 0) > 0 }
+        let read = client.chats.filter { !($0.unread || ($0.unread_count ?? 0) > 0) }
+        return Array((unread + read).prefix(7))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(client.isConnected ? WeChatTheme.green : WeChatTheme.badgeRed)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("WeChat Relay")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(client.isConnected ? "\(client.hostName) · \(client.latencyMs.map { "\($0)ms" } ?? "Connected")" : client.statusMessage)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    Task {
+                        if client.isConnected {
+                            await client.refreshChats()
+                        } else if !(await client.discoverLocalRelay()) {
+                            client.connect()
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .help(client.isConnected ? "Refresh chats" : "Reconnect / Auto-Discover")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if prioritizedChats.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: client.isConnected ? "checkmark.bubble" : "wifi.slash")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.secondary)
+                    Text(client.isConnected ? "No recent chats loaded" : "Disconnected from WeChat Relay")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(prioritizedChats) { chat in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    WeChatAvatar(name: chat.name, size: 28, cornerRadius: 4)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        HStack(spacing: 4) {
+                                            Text(chat.name)
+                                                .font(.system(size: 12.5, weight: chat.unread ? .semibold : .regular))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if let count = chat.unread_count, count > 0 {
+                                                Text("\(count)")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(WeChatTheme.badgeRed)
+                                                    .clipShape(Capsule())
+                                            }
+                                        }
+                                        if let preview = chat.preview, !preview.isEmpty {
+                                            Text(preview)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Button {
+                                        if replyingChat == chat.name {
+                                            replyingChat = nil
+                                        } else {
+                                            replyingChat = chat.name
+                                            quickReplyText = ""
+                                            sentFeedback = nil
+                                        }
+                                    } label: {
+                                        Image(systemName: "arrowshape.turn.up.left")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(replyingChat == chat.name ? WeChatTheme.green : .secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Quick Reply")
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    NSApp.activate(ignoringOtherApps: true)
+                                    NSApp.windows.first(where: { $0.title == "WeChat" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                                    Task { await client.selectChat(chat.name) }
+                                }
+
+                                if replyingChat == chat.name {
+                                    HStack(spacing: 6) {
+                                        TextField("Reply to \(chat.name)…", text: $quickReplyText)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(size: 12))
+                                            .onSubmit { submitQuickReply(to: chat.name) }
+                                        Button(sendingReply ? "…" : "Send") {
+                                            submitQuickReply(to: chat.name)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(WeChatTheme.green)
+                                        .controlSize(.small)
+                                        .disabled(sendingReply || quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    }
+                                    .padding(.leading, 36)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(maxHeight: 280)
+            }
+
+            if let sentFeedback {
+                Text(sentFeedback)
+                    .font(.system(size: 11))
+                    .foregroundStyle(WeChatTheme.green)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+            }
+
+            Divider()
+
+            HStack {
+                Button("Open WeChat Desktop") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.windows.first(where: { $0.title == "WeChat" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 12))
+                Spacer()
+                Button("Quit") {
+                    NSApp.terminate(nil)
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .frame(width: 310)
+    }
+
+    private func submitQuickReply(to chatName: String) {
+        let text = quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sendingReply else { return }
+        sendingReply = true
+        Task {
+            let ok = await client.sendQuickReply(chatName: chatName, text: text)
+            sendingReply = false
+            if ok {
+                quickReplyText = ""
+                replyingChat = nil
+                sentFeedback = "Sent to \(chatName)"
+            } else {
+                sentFeedback = "Failed to send to \(chatName)"
+            }
+        }
     }
 }

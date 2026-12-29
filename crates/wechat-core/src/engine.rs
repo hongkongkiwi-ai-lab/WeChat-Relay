@@ -1069,18 +1069,33 @@ impl WeChatEngine {
             WeChatError::new("io_error", format!("Failed to create output_dir: {}", e))
         })?;
 
+        let is_placeholder_query = query.map(|q| {
+            let l = q.trim().to_lowercase();
+            l.is_empty()
+                || l.contains("[photo]")
+                || l.contains("[image]")
+                || l.contains("[图片]")
+                || l.contains("[sticker]")
+                || l.contains("[表情]")
+                || l.contains("[动画表情]")
+        }).unwrap_or(true);
+
         let target_rect = query
+            .filter(|_| !is_placeholder_query)
             .and_then(|q| find_ocr_target(&snap, layout.message_area_rect, q, occurrence))
+            .or_else(|| detect_visual_media_bubble(&snap, layout.message_area_rect, occurrence))
             .unwrap_or(layout.message_area_rect);
 
-        // Try native WeChat right-click "Save As..." / "另存为..." when a specific target is matched
+        // Try native WeChat right-click "Save As..." / "另存为..." when a specific target is matched,
+        // unless caller asked for a silent viewport preview ("image_preview" / "sticker_preview").
+        let silent_preview = matches!(media_type, Some("image_preview") | Some("sticker_preview"));
         let ts = chrono::Utc::now().timestamp_millis();
         let file_name = format!("wechat_media_{}.png", ts);
         let out_dir_clean = out_dir.trim_end_matches('/');
         let mut file_path = format!("{}/{}", out_dir_clean, file_name);
         let mut saved_native = false;
         let mut voice_transcription: Option<String> = None;
-        if query.is_some() {
+        if query.is_some() && !silent_preview {
             let (tx, ty) = target_rect.center();
             let _ = right_click_local(&win, tx, ty);
             sleep_ms(220);
@@ -2573,4 +2588,98 @@ fn extract_member_count(title: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Detect an image/sticker visual bubble inside the chat message viewport without relying on OCR.
+/// Scans `area` (excluding the 56pt left/right avatar margins) for contiguous vertical bands (>= 48pt
+/// tall) that differ from the chat canvas background color, and returns the `occurrence`-th
+/// (1-indexed from bottom-most / most recent) bounding `Rect` in logical window coordinates.
+fn detect_visual_media_bubble(
+    snap: &WindowSnapshot,
+    area: Rect,
+    occurrence: usize,
+) -> Option<Rect> {
+    let (rgba, pw, ph) = snap.crop_rgba_logical(area);
+    if pw < 160 || ph < 80 {
+        return None;
+    }
+    let scale_x = pw as f64 / area.width.max(1.0);
+    let scale_y = ph as f64 / area.height.max(1.0);
+
+    // Sample canvas background color from a few interior pixels near top-center
+    let bg_x = (pw / 2) as usize;
+    let bg_y = 4.min(ph.saturating_sub(1)) as usize;
+    let bg_idx = (bg_y * pw as usize + bg_x) * 4;
+    if bg_idx + 2 >= rgba.len() {
+        return None;
+    }
+    let bg_r = rgba[bg_idx] as i32;
+    let bg_g = rgba[bg_idx + 1] as i32;
+    let bg_b = rgba[bg_idx + 2] as i32;
+
+    let margin_x = (56.0 * scale_x) as u32;
+    let x_start = margin_x.min(pw / 4);
+    let x_end = pw.saturating_sub(margin_x).max(x_start + 1);
+    let min_band_h = (48.0 * scale_y) as u32;
+    let min_band_w = (44.0 * scale_x) as u32;
+
+    // For each row (stepping by 2px for speed), find the [min_x, max_x] of pixels differing from bg
+    let mut bands: Vec<(u32, u32, u32, u32)> = Vec::new(); // (min_x, min_y, max_x, max_y)
+    let mut cur: Option<(u32, u32, u32, u32)> = None;
+    let mut gap_rows = 0u32;
+
+    for y in (0..ph).step_by(2) {
+        let mut row_min = u32::MAX;
+        let mut row_max = 0u32;
+        let mut non_bg_count = 0u32;
+        for x in (x_start..x_end).step_by(2) {
+            let idx = (y as usize * pw as usize + x as usize) * 4;
+            let dr = (rgba[idx] as i32 - bg_r).abs();
+            let dg = (rgba[idx + 1] as i32 - bg_g).abs();
+            let db = (rgba[idx + 2] as i32 - bg_b).abs();
+            if dr + dg + db > 28 {
+                non_bg_count += 1;
+                if x < row_min {
+                    row_min = x;
+                }
+                if x > row_max {
+                    row_max = x;
+                }
+            }
+        }
+        if non_bg_count >= 12 && row_max > row_min + min_band_w {
+            gap_rows = 0;
+            cur = match cur {
+                Some((cx0, cy0, cx1, _)) => Some((cx0.min(row_min), cy0, cx1.max(row_max), y)),
+                None => Some((row_min, y, row_max, y)),
+            };
+        } else if let Some(b) = cur {
+            gap_rows += 2;
+            if gap_rows > (10.0 * scale_y) as u32 {
+                if b.3.saturating_sub(b.1) >= min_band_h {
+                    bands.push(b);
+                }
+                cur = None;
+                gap_rows = 0;
+            }
+        }
+    }
+    if let Some(b) = cur {
+        if b.3.saturating_sub(b.1) >= min_band_h {
+            bands.push(b);
+        }
+    }
+
+    if bands.is_empty() {
+        return None;
+    }
+    // 1-indexed from bottom-most (most recent) media bubble
+    let rev_idx = occurrence.saturating_sub(1);
+    let chosen = bands.iter().rev().nth(rev_idx).or_else(|| bands.last())?;
+    let pad = 2.0;
+    let lx = area.x + (chosen.0 as f64 / scale_x) - pad;
+    let ly = area.y + (chosen.1 as f64 / scale_y) - pad;
+    let lw = ((chosen.2 - chosen.0) as f64 / scale_x) + pad * 2.0;
+    let lh = ((chosen.3 - chosen.1) as f64 / scale_y) + pad * 2.0;
+    Some(Rect::new(lx.max(area.x), ly.max(area.y), lw.min(area.width), lh.min(area.height)))
 }

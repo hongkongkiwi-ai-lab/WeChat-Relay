@@ -5,7 +5,11 @@ pub mod types;
 
 pub use commands::*;
 pub use events::*;
-pub use mcp_tools::all_mcp_tools;
+pub use mcp_tools::{
+    SUPPORTED_MCP_PROTOCOL_VERSIONS, all_mcp_prompts, all_mcp_resource_templates,
+    all_mcp_resources, all_mcp_tools, build_mcp_tool_result, encode_base64,
+    negotiate_mcp_protocol_version, percent_decode, render_mcp_prompt,
+};
 pub use types::*;
 
 #[cfg(test)]
@@ -160,5 +164,39 @@ mod tests {
         // Should not overwrite explicit pid
         cmd.set_default_pid(1746);
         assert_eq!(cmd.pid(), Some(728));
+    }
+
+    #[test]
+    fn mcp_catalog_resources_prompts_and_negotiation() {
+        // 31 live WeChat tools + 3 instant SQLite cache tools = 34
+        let tools = all_mcp_tools();
+        assert_eq!(tools.len(), 34);
+        assert!(tools.iter().any(|t| t["name"] == "list_cached_chats"));
+        assert!(tools.iter().any(|t| t["name"] == "get_cached_messages"));
+        assert!(tools.iter().any(|t| t["name"] == "search_cached_messages"));
+
+        // Protocol version negotiation
+        assert_eq!(negotiate_mcp_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_mcp_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_mcp_protocol_version(Some("2099-01-01")), "2025-03-26");
+        assert_eq!(negotiate_mcp_protocol_version(None), "2025-03-26");
+
+        // Resources, templates, prompts
+        assert!(all_mcp_resources().len() >= 3);
+        assert!(all_mcp_resource_templates().len() >= 2);
+        assert_eq!(all_mcp_prompts().len(), 4);
+        let rendered = render_mcp_prompt(
+            "summarize_chat",
+            &serde_json::json!({"chat_name": "Emily", "limit": 25}),
+        )
+        .unwrap();
+        assert!(rendered["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Emily"));
+
+        // Helpers
+        assert_eq!(percent_decode("Team%20Chat%20%E4%B8%AD%E6%96%87"), "Team Chat 中文");
+        assert_eq!(encode_base64(b"wechat-relay"), "d2VjaGF0LXJlbGF5");
     }
 }

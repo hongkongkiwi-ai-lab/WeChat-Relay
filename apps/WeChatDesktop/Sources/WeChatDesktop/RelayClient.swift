@@ -1,7 +1,9 @@
 import AppKit
 import AVFoundation
+import CryptoKit
 import Foundation
 import Network
+import Security
 import UserNotifications
 
 // MARK: - Voice Recorder Helper (AVAudioRecorder -> .m4a)
@@ -71,6 +73,13 @@ final class WeChatRelayClient: ObservableObject {
             AvatarCache.shared.configure(relayURL: relayURL, token: token)
         }
     }
+    /// Optional colon-separated SHA-256 leaf certificate fingerprint for pinning self-signed https:// / wss:// relays
+    @Published var tlsPinnedFingerprint: String {
+        didSet {
+            UserDefaults.standard.set(tlsPinnedFingerprint, forKey: "wechat_relay_tls_fp")
+            tlsDelegate.updatePinnedFingerprint(tlsPinnedFingerprint)
+        }
+    }
     @Published var isConnected = false
     @Published var statusMessage = "Connecting to WeChat Relay..."
     @Published var hostName = ""
@@ -91,8 +100,10 @@ final class WeChatRelayClient: ObservableObject {
     @Published var chatInfoLines: [String] = []
 
     @Published var quotedMessage: ChatMessage? = nil
+    @Published var pendingMessages: [PendingOutgoingMessage] = []
     @Published var isLoadingMessages = false
     @Published var lastError: String? = nil
+    @Published var permissionIssue: String? = nil // "screen_recording" | "accessibility"
     @Published var cacheStats: CacheStats? = nil
     @Published var cachedMediaImages: [String: NSImage] = [:]
     @Published var cachedMediaURLs: [String: URL] = [:]
@@ -116,13 +127,9 @@ final class WeChatRelayClient: ObservableObject {
     private var lastPathStatus: NWPath.Status? = nil
     private var lastPathInterfaceSignature: String = ""
     private var wakeObserver: NSObjectProtocol? = nil
-    private let session: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.waitsForConnectivity = false
-        cfg.timeoutIntervalForRequest = 35
-        cfg.timeoutIntervalForResource = 120
-        return URLSession(configuration: cfg)
-    }()
+    private let tlsDelegate: RelayTLSDelegate
+    private var notificationDelegate: WeChatNotificationDelegate? = nil
+    private let session: URLSession
 
     private var hasAppBundle: Bool {
         Bundle.main.bundleIdentifier != nil
@@ -131,8 +138,22 @@ final class WeChatRelayClient: ObservableObject {
     init() {
         let envRelay = ProcessInfo.processInfo.environment["WECHAT_RELAY_URL"]
         let envToken = ProcessInfo.processInfo.environment["WECHAT_RELAY_TOKEN"]
-        self.relayURL = envRelay ?? UserDefaults.standard.string(forKey: "wechat_relay_url") ?? "http://127.0.0.1:8765"
-        self.token = envToken ?? UserDefaults.standard.string(forKey: "wechat_relay_token") ?? ""
+        let envFp = ProcessInfo.processInfo.environment["WECHAT_RELAY_TLS_FP"]
+        let initialURL = envRelay ?? UserDefaults.standard.string(forKey: "wechat_relay_url") ?? "http://127.0.0.1:8765"
+        let initialToken = envToken ?? UserDefaults.standard.string(forKey: "wechat_relay_token") ?? ""
+        let initialFp = envFp ?? UserDefaults.standard.string(forKey: "wechat_relay_tls_fp") ?? ""
+        self.relayURL = initialURL
+        self.token = initialToken
+        self.tlsPinnedFingerprint = initialFp
+
+        let delegate = RelayTLSDelegate(pinnedFingerprint: initialFp)
+        self.tlsDelegate = delegate
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 35
+        cfg.timeoutIntervalForResource = 120
+        self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+
         AvatarCache.shared.configure(relayURL: self.relayURL, token: self.token)
         requestNotificationPermission()
         startNetworkAndWakeObservers()
@@ -173,7 +194,25 @@ final class WeChatRelayClient: ObservableObject {
 
     private func requestNotificationPermission() {
         guard hasAppBundle else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        let center = UNUserNotificationCenter.current()
+        let delegate = WeChatNotificationDelegate(client: self)
+        self.notificationDelegate = delegate
+        center.delegate = delegate
+        let replyAction = UNTextInputNotificationAction(
+            identifier: "QUICK_REPLY",
+            title: "Reply",
+            options: [],
+            textInputButtonTitle: "Send",
+            textInputPlaceholder: "Type a reply…"
+        )
+        let category = UNNotificationCategory(
+            identifier: "WECHAT_MESSAGE",
+            actions: [replyAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([category])
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
     private func updateDockBadge(_ unread: UInt32) {
@@ -182,14 +221,36 @@ final class WeChatRelayClient: ObservableObject {
         NSApp.dockTile.badgeLabel = display > 0 ? "\(display)" : nil
     }
 
-    private func postLocalNotification(title: String, body: String) {
+    private func postLocalNotification(title: String, body: String, chatName: String? = nil) {
         guard hasAppBundle else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
+        content.categoryIdentifier = "WECHAT_MESSAGE"
+        if let chatName {
+            content.userInfo = ["chat_name": chatName]
+        }
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
+    }
+
+    /// Send a quick reply to any chat (e.g., from macOS notification Quick Reply or Menubar popover).
+    @discardableResult
+    func sendQuickReply(chatName: String, text: String) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let res = await invoke(tool: "reply_to_messages_by_chat", args: [
+            "chat_name": chatName,
+            "messages": [trimmed]
+        ])
+        if res["ok"] as? Bool == true {
+            if activeChat == chatName {
+                await loadMessages(chatName: chatName, appendOlder: false)
+            }
+            return true
+        }
+        return false
     }
 
     private func normalizedBaseURLString() -> String {
@@ -465,9 +526,72 @@ final class WeChatRelayClient: ObservableObject {
         self.pendingCallbacks.removeAll()
         self.reconnectDelaySeconds = min(self.reconnectDelaySeconds * 2, 20)
         Task { @MainActor [weak self] in
+            // If connecting to localhost failed on first attempt, auto-probe alternate local ports (8765 <-> 8766)
+            if baseDelay == 1, let self, self.isLocalRelayURL() {
+                if await self.discoverLocalRelay() {
+                    return
+                }
+            }
             try? await Task.sleep(nanoseconds: baseDelay * 1_000_000_000 + jitterNs)
             guard let self, self.wsTask === task, !self.isManuallyDisconnected else { return }
             self.connect(resetSeq: false)
+        }
+    }
+
+    private func isLocalRelayURL() -> Bool {
+        let lower = normalizedBaseURLString().lowercased()
+        return lower.contains("127.0.0.1") || lower.contains("localhost")
+    }
+
+    /// Auto-discover a running local WeChat Relay across ports 8765 and 8766 (http/https).
+    @discardableResult
+    func discoverLocalRelay() async -> Bool {
+        let current = normalizedBaseURLString()
+        let candidates = [
+            "http://127.0.0.1:8765",
+            "http://127.0.0.1:8766",
+            "https://127.0.0.1:8765",
+            "https://127.0.0.1:8766",
+        ].filter { $0 != current }
+
+        for candidate in candidates {
+            guard let url = URL(string: "\(candidate)/health") else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 2.0
+            applyAuthHeaders(to: &req)
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (obj["service"] as? String) == "wechat-relay" {
+                relayURL = candidate
+                reconnectDelaySeconds = 1
+                statusMessage = "Auto-discovered relay at \(candidate)"
+                connect(resetSeq: true)
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Inspect any RPC response or error text for macOS Screen Recording / Accessibility permission denials.
+    private func inspectPermissions(from response: [String: Any]) {
+        let code = (response["code"] as? String ?? "").lowercased()
+        let err = (response["error"] as? String ?? "").lowercased()
+        let combined = "\(code) \(err)"
+        if combined.contains("screen_recording") || combined.contains("screen recording") {
+            permissionIssue = "screen_recording"
+        } else if combined.contains("accessibility") {
+            permissionIssue = "accessibility"
+        } else if response["ok"] as? Bool == true, response["chats"] != nil || response["messages"] != nil {
+            permissionIssue = nil
+        }
+    }
+
+    func openPrivacySettings(kind: String) {
+        let anchor = kind == "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -657,7 +781,8 @@ final class WeChatRelayClient: ObservableObject {
                     let prefix = instances.count > 1 && evPid != nil ? "[PID \(evPid!)] " : ""
                     postLocalNotification(
                         title: prefix + (delta.mentioned_me ? "@Me in \(delta.name)" : delta.name),
-                        body: delta.preview ?? "New WeChat message (\(delta.current_unread) unread)"
+                        body: delta.preview ?? "New WeChat message (\(delta.current_unread) unread)",
+                        chatName: delta.name
                     )
                     if delta.name == activeChat {
                         Task { await loadMessages(chatName: delta.name, appendOlder: false) }
@@ -737,6 +862,7 @@ final class WeChatRelayClient: ObservableObject {
                     }
                 }
                 if (wsRes["_ws_retryable"] as? Bool) != true && (wsRes["error"] as? String) != "WebSocket disconnected" {
+                    inspectPermissions(from: wsRes)
                     return wsRes
                 }
             }
@@ -778,6 +904,7 @@ final class WeChatRelayClient: ObservableObject {
                     }
                 }
                 if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    inspectPermissions(from: obj)
                     return obj
                 }
                 lastErr = "Invalid JSON response"
@@ -847,7 +974,9 @@ final class WeChatRelayClient: ObservableObject {
         loadingMediaIds.insert(msg.id)
         defer { loadingMediaIds.remove(msg.id) }
 
-        let mediaType: String = msg.isVoiceMessage ? "voice" : (msg.isImageMessage || msg.isStickerMessage ? "image" : (msg.isVideoMessage ? "video" : "file"))
+        let mediaType: String = msg.isVoiceMessage
+            ? "voice"
+            : (msg.isStickerMessage ? "sticker_preview" : (msg.isImageMessage ? "image_preview" : (msg.isVideoMessage ? "video" : "file")))
         let res = await invoke(tool: "download_chat_media", args: [
             "chat_name": chatName,
             "query": String(msg.text.prefix(32)),
@@ -1001,21 +1130,54 @@ final class WeChatRelayClient: ObservableObject {
 
     func sendText(_ text: String, mentionUsers: [String] = [], mentionAll: Bool = false) async {
         guard let chat = activeChat else { return }
+        let quoteText = quotedMessage.map { String($0.text.prefix(40)) }
+        quotedMessage = nil
+        let pending = PendingOutgoingMessage(
+            id: UUID().uuidString,
+            chatName: chat,
+            text: text,
+            mentionUsers: mentionUsers,
+            mentionAll: mentionAll,
+            quoteText: quoteText,
+            status: .sending,
+            createdAt: Date()
+        )
+        pendingMessages.append(pending)
+        await deliverPendingMessage(pending)
+    }
+
+    func retryPendingMessage(_ item: PendingOutgoingMessage) async {
+        if let idx = pendingMessages.firstIndex(where: { $0.id == item.id }) {
+            pendingMessages[idx].status = .sending
+            await deliverPendingMessage(pendingMessages[idx])
+        }
+    }
+
+    func dismissPendingMessage(_ item: PendingOutgoingMessage) {
+        pendingMessages.removeAll { $0.id == item.id }
+    }
+
+    private func deliverPendingMessage(_ item: PendingOutgoingMessage) async {
         var args: [String: Any] = [
-            "chat_name": chat,
-            "messages": [text],
-            "mention_users": mentionUsers,
-            "mention_all": mentionAll
+            "chat_name": item.chatName,
+            "messages": [item.text],
+            "mention_users": item.mentionUsers,
+            "mention_all": item.mentionAll
         ]
-        if let q = quotedMessage {
-            args["quote_message"] = String(q.text.prefix(40))
+        if let q = item.quoteText {
+            args["quote_message"] = q
         }
         let res = await invoke(tool: "reply_to_messages_by_chat", args: args)
         if res["ok"] as? Bool == true {
-            quotedMessage = nil
-            await loadMessages(chatName: chat, appendOlder: false)
+            pendingMessages.removeAll { $0.id == item.id }
+            if activeChat == item.chatName {
+                await loadMessages(chatName: item.chatName, appendOlder: false)
+            }
         } else {
-            lastError = res["error"] as? String ?? "Failed to send message"
+            let err = res["error"] as? String ?? "Failed to send message"
+            if let idx = pendingMessages.firstIndex(where: { $0.id == item.id }) {
+                pendingMessages[idx].status = .failed(err)
+            }
         }
     }
 
@@ -1216,5 +1378,112 @@ final class WeChatRelayClient: ObservableObject {
            let parsed = try? JSONDecoder().decode([SearchHit].self, from: d) {
             searchHits = parsed
         }
+    }
+}
+
+// MARK: - TLS Certificate SHA-256 Pinning Delegate
+
+/// Allows WeChatDesktop to connect securely to a self-signed `https://` / `wss://` wechat-relay
+/// when the user pins the relay's SHA-256 leaf certificate fingerprint (printed on relay startup).
+/// When no fingerprint is configured, falls back to standard macOS system trust evaluation.
+final class RelayTLSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pinnedNormalized: String
+
+    init(pinnedFingerprint: String) {
+        self.pinnedNormalized = Self.normalize(pinnedFingerprint)
+        super.init()
+    }
+
+    func updatePinnedFingerprint(_ fp: String) {
+        lock.lock()
+        self.pinnedNormalized = Self.normalize(fp)
+        lock.unlock()
+    }
+
+    private static func normalize(_ s: String) -> String {
+        s.uppercased().filter { $0.isHexDigit }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        lock.lock()
+        let expected = pinnedNormalized
+        lock.unlock()
+
+        // No custom pin -> standard macOS CA trust (Cloudflare Tunnel, Let's Encrypt, Tailscale HTTPS)
+        guard !expected.isEmpty else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf = chain.first else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let derData = SecCertificateCopyData(leaf) as Data
+        let digest = SHA256.hash(data: derData)
+        let actualHex = digest.map { String(format: "%02X", $0) }.joined()
+
+        if actualHex == expected {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+}
+
+/// Handles macOS notification inline Quick Reply and click-to-open-chat actions.
+final class WeChatNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    private weak var client: WeChatRelayClient?
+
+    init(client: WeChatRelayClient) {
+        self.client = client
+        super.init()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .badge])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let chatName = response.notification.request.content.userInfo["chat_name"] as? String
+        if response.actionIdentifier == "QUICK_REPLY",
+           let textResp = response as? UNTextInputNotificationResponse,
+           let chatName {
+            let replyText = textResp.userText
+            Task { @MainActor [weak self] in
+                await self?.client?.sendQuickReply(chatName: chatName, text: replyText)
+                completionHandler()
+            }
+            return
+        }
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier, let chatName {
+            Task { @MainActor [weak self] in
+                NSApp.activate(ignoringOtherApps: true)
+                await self?.client?.selectChat(chatName)
+                completionHandler()
+            }
+            return
+        }
+        completionHandler()
     }
 }

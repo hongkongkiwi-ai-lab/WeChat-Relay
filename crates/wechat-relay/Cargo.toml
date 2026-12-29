@@ -12,12 +12,17 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+rcgen = "0.13"
 rusqlite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
