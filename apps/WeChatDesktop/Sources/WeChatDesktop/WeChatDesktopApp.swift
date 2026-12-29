@@ -118,11 +118,16 @@ struct RootWorkspaceView: View {
                                 Text("\(pid)")
                                     .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(Color.white.opacity(0.65))
+                                    .lineLimit(1)
                             }
                         }
+                        .frame(width: 46, height: 36)
+                        .contentShape(Rectangle())
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
+                    .frame(width: 46)
                     .help("Switch WeChat Instance (\(client.instances.count) running)")
                 }
 

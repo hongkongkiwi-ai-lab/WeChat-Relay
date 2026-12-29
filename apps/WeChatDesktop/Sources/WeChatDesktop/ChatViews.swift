@@ -235,11 +235,15 @@ struct ChatRowView: View {
                         Text("[You were mentioned]")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(WeChatTheme.badgeRed)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     if chat.has_draft {
                         Text("[Draft]")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(WeChatTheme.badgeRed)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(chat.preview ?? "")
                         .font(.system(size: 11.5))
@@ -550,9 +554,11 @@ struct ChatDetailView: View {
                                     .font(.system(size: 16))
                                     .foregroundStyle(recorder.isRecording ? WeChatTheme.badgeRed : .primary.opacity(0.65))
                                 if recorder.isRecording {
-                                    Text("Recording \(recorder.recordingSeconds)s — click to send")
+                                    Text("\(recorder.recordingSeconds)s · Stop")
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundStyle(WeChatTheme.badgeRed)
+                                        .lineLimit(1)
+                                        .fixedSize()
                                 }
                             }
                         }
@@ -727,7 +733,7 @@ struct ChatDetailView: View {
                     .fill(WeChatTheme.divider)
                     .frame(width: 1)
                 ChatInfoDrawerView(client: client, isPresented: $showInfoDrawer)
-                    .frame(width: 264)
+                    .frame(width: 280)
                     .transition(.move(edge: .trailing))
             }
         }
@@ -841,7 +847,7 @@ struct ChatDetailView: View {
                 }
             }
             .padding(20)
-            .frame(width: 400)
+            .frame(minWidth: 400, idealWidth: 420, minHeight: 380)
         }
         .sheet(isPresented: Binding(
             get: { lightboxImage != nil },
@@ -1034,7 +1040,7 @@ struct MessageBubbleRow: View {
                     }
 
                     if isSelf {
-                        Spacer(minLength: 80)
+                        Spacer(minLength: 44)
                     } else {
                         WeChatAvatar(name: msg.sender_name ?? chatName, size: 34, cornerRadius: 4)
                     }
@@ -1130,7 +1136,7 @@ struct MessageBubbleRow: View {
                     if isSelf {
                         WeChatAvatar(name: "Me", size: 34, cornerRadius: 4, customColor: WeChatTheme.green)
                     } else {
-                        Spacer(minLength: 80)
+                        Spacer(minLength: 44)
                     }
                 }
             }
@@ -1204,7 +1210,7 @@ struct MessageBubbleRow: View {
                 }
             }
             .padding(12)
-            .frame(width: 256, alignment: .leading)
+            .frame(minWidth: 180, idealWidth: 248, maxWidth: 264, alignment: .leading)
             .background(WeChatTheme.surface)
             .cornerRadius(6)
             .overlay(
@@ -1366,7 +1372,7 @@ struct MessageBubbleRow: View {
                     .foregroundStyle(isVideo ? .white : WeChatTheme.green)
             }
         }
-        .frame(width: 230)
+        .frame(minWidth: 180, idealWidth: 230, maxWidth: 248)
         .padding(11)
         .background(WeChatTheme.surface)
         .cornerRadius(5)
@@ -1535,7 +1541,7 @@ struct ChatInfoDrawerView: View {
                             Text("Sticky on Top")
                                 .font(.system(size: 12.5))
                             Spacer()
-                            Toggle("", isOn: Binding(
+                            Toggle("Sticky on Top", isOn: Binding(
                                 get: { chat.pinned },
                                 set: { val in
                                     Task {
@@ -1546,6 +1552,7 @@ struct ChatInfoDrawerView: View {
                                     }
                                 }
                             ))
+                            .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.mini)
                         }
@@ -1553,7 +1560,7 @@ struct ChatInfoDrawerView: View {
                             Text("Mute Notifications")
                                 .font(.system(size: 12.5))
                             Spacer()
-                            Toggle("", isOn: Binding(
+                            Toggle("Mute Notifications", isOn: Binding(
                                 get: { chat.muted },
                                 set: { val in
                                     Task {
@@ -1564,6 +1571,7 @@ struct ChatInfoDrawerView: View {
                                     }
                                 }
                             ))
+                            .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.mini)
                         }
@@ -1606,6 +1614,7 @@ struct ChatInfoDrawerView: View {
                             }
                         }
                         .controlSize(.small)
+                        .fixedSize()
                     }
                 }
 
@@ -1634,6 +1643,7 @@ struct ChatInfoDrawerView: View {
                             }
                         }
                         .controlSize(.small)
+                        .fixedSize()
                     }
 
                     HStack(spacing: 6) {
@@ -1653,6 +1663,7 @@ struct ChatInfoDrawerView: View {
                             }
                         }
                         .controlSize(.small)
+                        .fixedSize()
                         Button("-") {
                             guard let chat = client.activeChat, !memberInput.isEmpty else { return }
                             Task {
@@ -1666,6 +1677,7 @@ struct ChatInfoDrawerView: View {
                             }
                         }
                         .controlSize(.small)
+                        .fixedSize()
                     }
 
                     HStack(spacing: 6) {
@@ -1685,6 +1697,7 @@ struct ChatInfoDrawerView: View {
                             }
                         }
                         .controlSize(.small)
+                        .fixedSize()
                     }
                 }
 
@@ -1730,48 +1743,52 @@ struct StickerPickerPopover: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Picker("", selection: $tab) {
+            Picker("Sticker Tab", selection: $tab) {
                 Text("Emoji").tag(0)
                 Text("Favorites").tag(1)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
 
-            if tab == 0 {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 6) {
-                    ForEach(builtInWeChatEmojis) { preset in
-                        Button {
-                            Task { await client.sendSticker(emojiCode: preset.code) }
-                            isPresented = false
-                        } label: {
-                            Text(preset.glyph)
-                                .font(.system(size: 22))
-                                .frame(width: 38, height: 38)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("\(preset.label) \(preset.code)")
-                    }
-                }
-            } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5), spacing: 8) {
-                    ForEach(1...15, id: \.self) { idx in
-                        Button {
-                            Task { await client.sendSticker(favoriteIndex: idx) }
-                            isPresented = false
-                        } label: {
-                            VStack(spacing: 2) {
-                                Image(systemName: "sparkles.rectangle.stack")
-                                    .font(.system(size: 17))
-                                    .foregroundStyle(WeChatTheme.green)
-                                Text("#\(idx)").font(.caption2)
+            ScrollView {
+                if tab == 0 {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 6), spacing: 6) {
+                        ForEach(builtInWeChatEmojis) { preset in
+                            Button {
+                                Task { await client.sendSticker(emojiCode: preset.code) }
+                                isPresented = false
+                            } label: {
+                                Text(preset.glyph)
+                                    .font(.system(size: 22))
+                                    .frame(width: 38, height: 38)
                             }
-                            .frame(width: 48, height: 48)
-                            .background(WeChatTheme.subtleSurface)
-                            .cornerRadius(6)
+                            .buttonStyle(.borderless)
+                            .help("\(preset.label) \(preset.code)")
                         }
-                        .buttonStyle(.plain)
+                    }
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5), spacing: 8) {
+                        ForEach(1...15, id: \.self) { idx in
+                            Button {
+                                Task { await client.sendSticker(favoriteIndex: idx) }
+                                isPresented = false
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(systemName: "sparkles.rectangle.stack")
+                                        .font(.system(size: 17))
+                                        .foregroundStyle(WeChatTheme.green)
+                                    Text("#\(idx)").font(.caption2)
+                                }
+                                .frame(width: 48, height: 48)
+                                .background(WeChatTheme.subtleSurface)
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
+            .frame(height: 220)
 
             Divider()
 
@@ -1790,7 +1807,7 @@ struct StickerPickerPopover: View {
             .foregroundStyle(WeChatTheme.green)
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 320)
     }
 }
 

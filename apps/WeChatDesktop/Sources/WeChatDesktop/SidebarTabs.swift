@@ -167,7 +167,7 @@ struct ContactsTabView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear {
             Task {
@@ -224,8 +224,9 @@ struct ContactsTabView: View {
     }
 
     private func contactProfileCard(_ contact: ContactEntry) -> some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 20) {
+        ScrollView {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 20) {
                 // Header: 64×64 Avatar + Name + WeChat ID
                 HStack(spacing: 16) {
                     WeChatAvatar(name: contact.name, size: 64, cornerRadius: 6)
@@ -303,16 +304,18 @@ struct ContactsTabView: View {
                 }
                 .padding(.top, 8)
             }
-            .padding(32)
-            .frame(maxWidth: 480)
-            .background(WeChatTheme.surface)
-            .cornerRadius(8)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(WeChatTheme.divider, lineWidth: 1)
-            )
-            .padding(32)
-            Spacer()
+                .padding(32)
+                .frame(maxWidth: 480)
+                .background(WeChatTheme.surface)
+                .cornerRadius(8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(WeChatTheme.divider, lineWidth: 1)
+                )
+                .padding(32)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -397,65 +400,73 @@ struct ContactsTabView: View {
     }
 
     private var addContactPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Add Contact by WeChat ID / Phone")
-                .font(.system(size: 16, weight: .semibold))
-            TextField("WeChat ID or phone number", text: $addWechatId)
-                .textFieldStyle(.roundedBorder)
-            TextField("Greeting message (optional)", text: $addGreeting)
-                .textFieldStyle(.roundedBorder)
-            Button("Send Friend Request") {
-                guard !addWechatId.isEmpty else { return }
-                Task {
-                    _ = await client.invoke(tool: "add_contact_by_wechat_id", args: [
-                        "wechat_id": addWechatId,
-                        "greeting": addGreeting,
-                        "confirm": true
-                    ])
-                    addWechatId = ""
-                    addGreeting = ""
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Add Contact by WeChat ID / Phone")
+                    .font(.system(size: 16, weight: .semibold))
+                TextField("WeChat ID or phone number", text: $addWechatId)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Greeting message (optional)", text: $addGreeting)
+                    .textFieldStyle(.roundedBorder)
+                Button("Send Friend Request") {
+                    guard !addWechatId.isEmpty else { return }
+                    Task {
+                        _ = await client.invoke(tool: "add_contact_by_wechat_id", args: [
+                            "wechat_id": addWechatId,
+                            "greeting": addGreeting,
+                            "confirm": true
+                        ])
+                        addWechatId = ""
+                        addGreeting = ""
+                    }
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(WeChatTheme.green)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(WeChatTheme.green)
+            .padding(28)
+            .frame(maxWidth: 440)
+            .background(WeChatTheme.surface)
+            .cornerRadius(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(WeChatTheme.divider, lineWidth: 1))
+            .padding(32)
+            .frame(maxWidth: .infinity)
         }
-        .padding(28)
-        .frame(maxWidth: 440)
-        .background(WeChatTheme.surface)
-        .cornerRadius(8)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(WeChatTheme.divider, lineWidth: 1))
     }
 
     private var createGroupPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Start New Group Chat")
-                .font(.system(size: 16, weight: .semibold))
-            TextField("Group Name (optional)", text: $newGroupName)
-                .textFieldStyle(.roundedBorder)
-            TextField("Member names (comma-separated, 2+)", text: $newGroupMembers)
-                .textFieldStyle(.roundedBorder)
-            Button("Create Group") {
-                let members = newGroupMembers
-                    .split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                guard members.count >= 2 else { return }
-                Task {
-                    var args: [String: Any] = ["members": members, "confirm": true]
-                    if !newGroupName.isEmpty { args["group_name"] = newGroupName }
-                    _ = await client.invoke(tool: "create_group_chat", args: args)
-                    newGroupMembers = ""
-                    newGroupName = ""
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Start New Group Chat")
+                    .font(.system(size: 16, weight: .semibold))
+                TextField("Group Name (optional)", text: $newGroupName)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Member names (comma-separated, 2+)", text: $newGroupMembers)
+                    .textFieldStyle(.roundedBorder)
+                Button("Create Group") {
+                    let members = newGroupMembers
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    guard members.count >= 2 else { return }
+                    Task {
+                        var args: [String: Any] = ["members": members, "confirm": true]
+                        if !newGroupName.isEmpty { args["group_name"] = newGroupName }
+                        _ = await client.invoke(tool: "create_group_chat", args: args)
+                        newGroupMembers = ""
+                        newGroupName = ""
+                    }
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(WeChatTheme.green)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(WeChatTheme.green)
+            .padding(28)
+            .frame(maxWidth: 440)
+            .background(WeChatTheme.surface)
+            .cornerRadius(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(WeChatTheme.divider, lineWidth: 1))
+            .padding(32)
+            .frame(maxWidth: .infinity)
         }
-        .padding(28)
-        .frame(maxWidth: 440)
-        .background(WeChatTheme.surface)
-        .cornerRadius(8)
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(WeChatTheme.divider, lineWidth: 1))
     }
 }
 
@@ -530,6 +541,7 @@ struct MomentsTabView: View {
                         .padding(.trailing, 24)
                         .offset(y: 22)
                     }
+                    .zIndex(1)
                     .padding(.bottom, 34)
 
                     // Feed Cards
@@ -801,10 +813,13 @@ struct FavoritesTabView: View {
                             .frame(width: 18)
                         Text(cat)
                             .font(.system(size: 13))
+                            .lineLimit(1)
                     }
                     .padding(.vertical, 4)
                 }
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .background(WeChatTheme.sidebarBackground)
             }
             .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
 
@@ -870,6 +885,7 @@ struct FavoritesTabView: View {
                     .background(WeChatTheme.chatCanvas)
                 }
             }
+            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { Task { await client.loadFavorites() } }
     }
@@ -906,19 +922,22 @@ struct GlobalSearchTabView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
+                .frame(minWidth: 180, maxWidth: .infinity)
                 .background(WeChatTheme.searchFieldBackground)
                 .cornerRadius(5)
 
-                Picker("", selection: $searchMode) {
+                Picker("Search Mode", selection: $searchMode) {
                     Text("Instant Cache").tag(0)
                     Text("Live WeChat").tag(1)
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 210)
+                .fixedSize()
 
                 Button("Search") { runSearch() }
                     .buttonStyle(.borderedProminent)
                     .tint(WeChatTheme.green)
+                    .fixedSize()
             }
             .padding(.horizontal, 20)
             .frame(height: 52)
@@ -1016,10 +1035,13 @@ struct SettingsTabView: View {
                             .frame(width: 9, height: 9)
                         Text(client.statusMessage)
                             .font(.system(size: 12))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer()
                         Button("Reconnect") { client.connect() }
                             .buttonStyle(.borderedProminent)
                             .tint(WeChatTheme.green)
+                            .fixedSize()
                     }
                 }
 
@@ -1048,7 +1070,13 @@ struct SettingsTabView: View {
                     if let stats = client.cacheStats {
                         LabeledContent("Cached Chats", value: "\(stats.total_chats)")
                         LabeledContent("Cached Messages", value: "\(stats.total_messages)")
-                        LabeledContent("Database Path", value: stats.db_path)
+                        LabeledContent("Database Path") {
+                            Text(stats.db_path)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .multilineTextAlignment(.trailing)
+                        }
                     } else {
                         Text("Cache stats unavailable")
                             .foregroundStyle(.secondary)
@@ -1059,7 +1087,7 @@ struct SettingsTabView: View {
                 }
             }
             .formStyle(.grouped)
-            .padding(16)
+            .scrollContentBackground(.hidden)
         }
         .background(WeChatTheme.chatCanvas)
         .onAppear { Task { await client.loadCacheStats() } }
