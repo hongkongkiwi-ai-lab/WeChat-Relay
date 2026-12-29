@@ -14,6 +14,12 @@ final class VoiceRecorder: NSObject, ObservableObject {
     private var outputURL: URL?
 
     func startRecording() throws {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        } else if status == .denied || status == .restricted {
+            throw NSError(domain: "VoiceRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone access denied in System Settings → Privacy & Security → Microphone"])
+        }
         let dir = FileManager.default.temporaryDirectory
         let url = dir.appendingPathComponent("wechat_voice_\(Int(Date().timeIntervalSince1970)).m4a")
         let settings: [String: Any] = [
@@ -24,7 +30,9 @@ final class VoiceRecorder: NSObject, ObservableObject {
         ]
         let rec = try AVAudioRecorder(url: url, settings: settings)
         rec.prepareToRecord()
-        rec.record()
+        guard rec.record() else {
+            throw NSError(domain: "VoiceRecorder", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to start audio recording"])
+        }
         recorder = rec
         outputURL = url
         recordingSeconds = 0
@@ -86,7 +94,13 @@ final class WeChatRelayClient: ObservableObject {
     private var wsTask: URLSessionWebSocketTask?
     private var pendingCallbacks: [String: CheckedContinuation<[String: Any], Never>] = [:]
     private var messageOffset: Int = 0
+    private var reconnectDelaySeconds: UInt64 = 2
+    private var isManuallyDisconnected = false
     private let session = URLSession(configuration: .default)
+
+    private var hasAppBundle: Bool {
+        Bundle.main.bundleIdentifier != nil
+    }
 
     init() {
         let envRelay = ProcessInfo.processInfo.environment["WECHAT_RELAY_URL"]
@@ -97,14 +111,18 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     private func requestNotificationPermission() {
+        guard hasAppBundle else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
     private func updateDockBadge(_ unread: UInt32) {
-        NSApp.dockTile.badgeLabel = unread > 0 ? "\(unread)" : nil
+        let combined = instanceUnreadCounts.isEmpty ? unread : instanceUnreadCounts.values.reduce(0, +)
+        let display = max(unread, combined)
+        NSApp.dockTile.badgeLabel = display > 0 ? "\(display)" : nil
     }
 
     private func postLocalNotification(title: String, body: String) {
+        guard hasAppBundle else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -113,31 +131,36 @@ final class WeChatRelayClient: ObservableObject {
         UNUserNotificationCenter.current().add(req)
     }
 
+    private func buildURL(path: String, queryItems: [URLQueryItem] = [], webSocket: Bool = false) -> URL? {
+        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var comps = URLComponents(string: base) else { return nil }
+        if webSocket {
+            comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
+        }
+        comps.path = (comps.path.isEmpty ? "" : comps.path) + path
+        if !queryItems.isEmpty {
+            comps.queryItems = queryItems
+        }
+        return comps.url
+    }
+
     // MARK: WebSocket Lifecycle
 
     func connect() {
         disconnect()
-        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var wsString = base
-            .replacingOccurrences(of: "https://", with: "wss://")
-            .replacingOccurrences(of: "http://", with: "ws://")
-        wsString += "/ws"
-        var queryItems: [String] = []
+        isManuallyDisconnected = false
+        var queryItems: [URLQueryItem] = []
         if !token.isEmpty {
-            let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-            queryItems.append("token=\(encoded)")
+            queryItems.append(URLQueryItem(name: "token", value: token))
         }
         if let pid = selectedPid {
-            queryItems.append("pid=\(pid)")
+            queryItems.append(URLQueryItem(name: "pid", value: String(pid)))
         }
-        if !queryItems.isEmpty {
-            wsString += "?" + queryItems.joined(separator: "&")
-        }
-        guard let url = URL(string: wsString) else {
+        guard let url = buildURL(path: "/ws", queryItems: queryItems, webSocket: true) else {
             statusMessage = "Invalid Relay URL"
             return
         }
-        statusMessage = "Connecting to \(base)..."
+        statusMessage = "Connecting to \(relayURL)..."
         let task = session.webSocketTask(with: url)
         wsTask = task
         task.resume()
@@ -145,9 +168,15 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func disconnect() {
-        wsTask?.cancel(with: .normalClosure, reason: nil)
+        isManuallyDisconnected = true
+        let old = wsTask
         wsTask = nil
+        old?.cancel(with: .normalClosure, reason: nil)
         isConnected = false
+        for (_, cont) in pendingCallbacks {
+            cont.resume(returning: ["ok": false, "error": "WebSocket disconnected"])
+        }
+        pendingCallbacks.removeAll()
     }
 
     func sendSubscribe(pid: Int32?) {
@@ -196,6 +225,8 @@ final class WeChatRelayClient: ObservableObject {
         task.receive { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
+                // Ignore events from stale/cancelled WebSocket tasks
+                guard self.wsTask === task else { return }
                 switch result {
                 case .success(let message):
                     if case .string(let text) = message {
@@ -203,13 +234,17 @@ final class WeChatRelayClient: ObservableObject {
                     }
                     self.receiveLoop(task: task)
                 case .failure(let err):
+                    guard !self.isManuallyDisconnected else { return }
                     self.isConnected = false
-                    self.statusMessage = "Disconnected (\(err.localizedDescription)) — reconnecting..."
+                    let delay = self.reconnectDelaySeconds
+                    self.statusMessage = "Disconnected (\(err.localizedDescription)) — reconnecting in \(delay)s..."
                     for (_, cont) in self.pendingCallbacks {
                         cont.resume(returning: ["ok": false, "error": "WebSocket disconnected"])
                     }
                     self.pendingCallbacks.removeAll()
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    self.reconnectDelaySeconds = min(self.reconnectDelaySeconds * 2, 30)
+                    try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                    guard self.wsTask === task, !self.isManuallyDisconnected else { return }
                     self.connect()
                 }
             }
@@ -244,6 +279,7 @@ final class WeChatRelayClient: ObservableObject {
         switch type {
         case "connected":
             isConnected = true
+            reconnectDelaySeconds = 2
             hostName = ev["host_name"] as? String ?? "macOS Host"
             if let instRaw = ev["instances"],
                let d = try? JSONSerialization.data(withJSONObject: instRaw),
@@ -363,6 +399,13 @@ final class WeChatRelayClient: ObservableObject {
                let text = String(data: data, encoding: .utf8) {
                 return await withCheckedContinuation { cont in
                     pendingCallbacks[reqId] = cont
+                    // 30-second timeout so callers never hang forever
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                        if let c = self?.pendingCallbacks.removeValue(forKey: reqId) {
+                            c.resume(returning: ["ok": false, "error": "RPC request '\(tool)' timed out"])
+                        }
+                    }
                     ws.send(.string(text)) { [weak self] err in
                         if let err {
                             Task { @MainActor in
@@ -407,9 +450,9 @@ final class WeChatRelayClient: ObservableObject {
             lastError = "Could not read file: \(fileURL.lastPathComponent)"
             return nil
         }
-        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let encodedName = fileURL.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "upload.bin"
-        guard let url = URL(string: "\(base)/api/v1/media/upload?filename=\(encodedName)") else { return nil }
+        guard let url = buildURL(path: "/api/v1/media/upload", queryItems: [
+            URLQueryItem(name: "filename", value: fileURL.lastPathComponent)
+        ]) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -418,7 +461,11 @@ final class WeChatRelayClient: ObservableObject {
         }
         req.httpBody = data
         do {
-            let (respData, _) = try await session.data(for: req)
+            let (respData, resp) = try await session.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                lastError = "Upload failed (HTTP \(http.statusCode))"
+                return nil
+            }
             return try JSONDecoder().decode(UploadResult.self, from: respData)
         } catch {
             lastError = "Upload failed: \(error.localizedDescription)"
@@ -427,14 +474,19 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func downloadRemoteMedia(hostPath: String) async -> Data? {
-        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let encoded = hostPath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? hostPath
-        guard let url = URL(string: "\(base)/api/v1/media/file?path=\(encoded)") else { return nil }
+        guard let url = buildURL(path: "/api/v1/media/file", queryItems: [
+            URLQueryItem(name: "path", value: hostPath)
+        ]) else { return nil }
         var req = URLRequest(url: url)
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        return try? await session.data(for: req).0
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return data
     }
 
     /// Downloads media for a chat message via the relay, caches it locally in temp dir,
@@ -461,7 +513,8 @@ final class WeChatRelayClient: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let ext = URL(fileURLWithPath: hostPath).pathExtension
         let safeExt = ext.isEmpty ? (msg.isVoiceMessage ? "m4a" : "png") : ext
-        let dest = dir.appendingPathComponent("\(abs(msg.id.hashValue)).\(safeExt)")
+        let safeHash = String(UInt(bitPattern: msg.id.hashValue), radix: 16)
+        let dest = dir.appendingPathComponent("\(safeHash).\(safeExt)")
         do {
             try data.write(to: dest)
             cachedMediaURLs[msg.id] = dest
@@ -476,14 +529,15 @@ final class WeChatRelayClient: ObservableObject {
 
     // MARK: SQLite Cache Hydration & Search
 
-    private func cacheRequest(path: String) async -> [String: Any]? {
-        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)\(path)") else { return nil }
+    private func cacheRequest(path: String, queryItems: [URLQueryItem] = []) async -> [String: Any]? {
+        guard let url = buildURL(path: path, queryItems: queryItems) else { return nil }
         var req = URLRequest(url: url)
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        guard let (data, _) = try? await session.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -498,8 +552,8 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func loadCachedChats() async {
-        let pidQuery = selectedPid.map { "?pid=\($0)" } ?? ""
-        guard let obj = await cacheRequest(path: "/api/v1/cache/chats\(pidQuery)"),
+        let items = selectedPid.map { [URLQueryItem(name: "pid", value: String($0))] } ?? []
+        guard let obj = await cacheRequest(path: "/api/v1/cache/chats", queryItems: items),
               let raw = obj["chats"],
               let d = try? JSONSerialization.data(withJSONObject: raw),
               let parsed = try? JSONDecoder().decode([ChatSession].self, from: d),
@@ -510,9 +564,14 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func loadCachedMessages(chatName: String) async {
-        let encoded = chatName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? chatName
-        let pidQuery = selectedPid.map { "&pid=\($0)" } ?? ""
-        guard let obj = await cacheRequest(path: "/api/v1/cache/messages?chat_name=\(encoded)&limit=60\(pidQuery)"),
+        var items = [
+            URLQueryItem(name: "chat_name", value: chatName),
+            URLQueryItem(name: "limit", value: "60")
+        ]
+        if let pid = selectedPid {
+            items.append(URLQueryItem(name: "pid", value: String(pid)))
+        }
+        guard let obj = await cacheRequest(path: "/api/v1/cache/messages", queryItems: items),
               let raw = obj["messages"],
               let d = try? JSONSerialization.data(withJSONObject: raw),
               let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d),
@@ -523,9 +582,14 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func searchCache(query: String) async {
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-        let pidQuery = selectedPid.map { "&pid=\($0)" } ?? ""
-        guard let obj = await cacheRequest(path: "/api/v1/cache/search?q=\(encoded)&limit=50\(pidQuery)"),
+        var items = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: "50")
+        ]
+        if let pid = selectedPid {
+            items.append(URLQueryItem(name: "pid", value: String(pid)))
+        }
+        guard let obj = await cacheRequest(path: "/api/v1/cache/search", queryItems: items),
               let raw = obj["hits"],
               let d = try? JSONSerialization.data(withJSONObject: raw),
               let parsed = try? JSONDecoder().decode([SearchHit].self, from: d) else { return }
@@ -557,24 +621,29 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func loadMessages(chatName: String, appendOlder: Bool) async {
+        let targetPid = selectedPid
         isLoadingMessages = true
         defer { isLoadingMessages = false }
-        if appendOlder {
-            messageOffset += 20
-        } else {
-            messageOffset = 0
-        }
+        let requestedOffset = appendOlder ? (messageOffset + 20) : 0
         let res = await invoke(tool: "fetch_messages_by_chat", args: [
             "chat_name": chatName,
             "limit": 30,
-            "offset": messageOffset
+            "offset": requestedOffset
         ])
+        // Discard stale response if user switched chat or instance while in-flight
+        guard activeChat == chatName, selectedPid == targetPid else { return }
         if let raw = res["messages"],
            let d = try? JSONSerialization.data(withJSONObject: raw),
            let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d) {
             if appendOlder {
-                messages = parsed + messages
+                if !parsed.isEmpty {
+                    messageOffset = requestedOffset
+                    let existingIds = Set(messages.map(\.id))
+                    let uniqueOlder = parsed.filter { !existingIds.contains($0.id) }
+                    messages = uniqueOlder + messages
+                }
             } else {
+                messageOffset = 0
                 messages = parsed
             }
         }

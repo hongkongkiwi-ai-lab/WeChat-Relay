@@ -26,7 +26,7 @@ struct ChatSession: Codable, Identifiable, Hashable {
 }
 
 struct ChatMessage: Codable, Identifiable, Hashable {
-    var id: String { "\(sender)_\(time ?? "")_\(text.prefix(32))_\(voice_duration_sec ?? 0)" }
+    var id: String { "\(sender)_\(sender_name ?? "")_\(time ?? "")_\(text.prefix(48))_\(voice_duration_sec ?? 0)_\(quoted_text?.prefix(16) ?? "")" }
     let sender: String // "SELF", "OTHER", "SYSTEM"
     let sender_name: String?
     let text: String
@@ -36,6 +36,7 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     let voice_transcribed: Bool?
     let voice_duration_sec: UInt32?
     let quoted_text: String?
+    let forwarded_messages: [ChatMessage]?
 
     var isVoiceMessage: Bool {
         if is_voice || msg_type == "voice" { return true }

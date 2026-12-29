@@ -19,12 +19,26 @@ UNINSTALL=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --bind) BIND_ADDR="$2"; shift 2 ;;
-    --token) RELAY_TOKEN="$2"; shift 2 ;;
+    --bind)
+      [[ $# -ge 2 ]] || { echo "Error: --bind requires a value" >&2; exit 1; }
+      BIND_ADDR="$2"; shift 2 ;;
+    --token)
+      [[ $# -ge 2 ]] || { echo "Error: --token requires a value" >&2; exit 1; }
+      RELAY_TOKEN="$2"; shift 2 ;;
     --uninstall) UNINSTALL=true; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
+
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "$s"
+}
 
 if [[ "$UNINSTALL" == "true" ]]; then
   echo "==> Unloading and removing $PLIST_PATH..."
@@ -40,10 +54,12 @@ mkdir -p "$BIN_DIR" "$LOG_DIR" "$HOME/Library/LaunchAgents"
 cp "$ROOT_DIR/target/release/wechat-relay" "$BIN_PATH"
 chmod +x "$BIN_PATH"
 
+ESCAPED_BIND="$(xml_escape "$BIND_ADDR")"
 TOKEN_ENV=""
 if [[ -n "$RELAY_TOKEN" ]]; then
+  ESCAPED_TOKEN="$(xml_escape "$RELAY_TOKEN")"
   TOKEN_ENV="        <key>WECHAT_RELAY_TOKEN</key>
-        <string>${RELAY_TOKEN}</string>"
+        <string>${ESCAPED_TOKEN}</string>"
 fi
 
 cat > "$PLIST_PATH" <<PLIST
@@ -57,7 +73,7 @@ cat > "$PLIST_PATH" <<PLIST
     <array>
         <string>${BIN_PATH}</string>
         <string>--bind</string>
-        <string>${BIND_ADDR}</string>
+        <string>${ESCAPED_BIND}</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -76,6 +92,7 @@ ${TOKEN_ENV}
 </dict>
 </plist>
 PLIST
+chmod 600 "$PLIST_PATH"
 
 echo "==> Loading LaunchAgent $LABEL..."
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true

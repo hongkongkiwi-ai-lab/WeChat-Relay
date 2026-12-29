@@ -203,6 +203,10 @@ final class AudioPlaybackController: NSObject, ObservableObject, AVAudioPlayerDe
     private var player: AVAudioPlayer?
     private var timer: Timer?
 
+    deinit {
+        timer?.invalidate()
+    }
+
     func play(url: URL, messageId: String) {
         if playingMessageId == messageId {
             stop()
@@ -213,7 +217,10 @@ final class AudioPlaybackController: NSObject, ObservableObject, AVAudioPlayerDe
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = self
             p.prepareToPlay()
-            p.play()
+            guard p.play() else {
+                stop()
+                return
+            }
             player = p
             playingMessageId = messageId
             progress = 0

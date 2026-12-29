@@ -113,18 +113,32 @@ struct CacheSearchQuery {
     token: Option<String>,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Option<&str>) -> bool {
     let Some(secret) = expected else {
         return true;
     };
     if let Some(qt) = query_token {
-        if qt == secret {
+        if constant_time_eq(qt.as_bytes(), secret.as_bytes()) {
             return true;
         }
     }
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(bearer) = auth.strip_prefix("Bearer ") {
-            if bearer.trim() == secret {
+        let mut parts = auth.splitn(2, ' ');
+        if let (Some(scheme), Some(bearer)) = (parts.next(), parts.next()) {
+            if scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(bearer.trim().as_bytes(), secret.as_bytes())
+            {
                 return true;
             }
         }
@@ -252,7 +266,13 @@ async fn main() {
                                     .fields
                                     .get("active_chat")
                                     .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
+                                    .map(|s| s.to_string())
+                                    .or_else(|| {
+                                        chats
+                                            .iter()
+                                            .find(|c| c.is_active)
+                                            .map(|c| c.name.clone())
+                                    });
 
                                 let _ = poll_state.cache.upsert_chats(target_pid, &chats);
 
@@ -730,28 +750,41 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: 
     let write_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                Ok(ev) = events_rx.recv() => {
-                    let filter_pid = *sub_pid_writer.lock().unwrap();
-                    if let (Some(target), Some(ev_pid)) = (filter_pid, ev.pid()) {
-                        if ev_pid != target {
+                recv_res = events_rx.recv() => {
+                    match recv_res {
+                        Ok(ev) => {
+                            let filter_pid = *sub_pid_writer.lock().unwrap_or_else(|e| e.into_inner());
+                            if let (Some(target), Some(ev_pid)) = (filter_pid, ev.pid()) {
+                                if ev_pid != target {
+                                    continue;
+                                }
+                            }
+                            let msg = WsServerMessage::Event(ev);
+                            if let Ok(txt) = serde_json::to_string(&msg) {
+                                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!("WebSocket client lagged behind broadcast by {} events", skipped);
                             continue;
                         }
-                    }
-                    let msg = WsServerMessage::Event(ev);
-                    if let Ok(txt) = serde_json::to_string(&msg) {
-                        if ws_tx.send(Message::Text(txt.into())).await.is_err() {
-                            break;
-                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Some(direct) = reply_rx.recv() => {
-                    if let Ok(txt) = serde_json::to_string(&direct) {
-                        if ws_tx.send(Message::Text(txt.into())).await.is_err() {
-                            break;
+                direct = reply_rx.recv() => {
+                    match direct {
+                        Some(direct) => {
+                            if let Ok(txt) = serde_json::to_string(&direct) {
+                                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
+                        None => break,
                     }
                 }
-                else => break,
             }
         }
     });
@@ -764,12 +797,15 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: 
                     let _ = reply_tx.send(WsServerMessage::Pong).await;
                 }
                 Ok(WsClientMessage::Subscribe { pid }) => {
-                    *subscribed_pid.lock().unwrap() = pid;
+                    *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner()) = pid;
                 }
                 Ok(WsClientMessage::Invoke {
                     request_id,
-                    command,
+                    mut command,
                 }) => {
+                    if let Some(sub_pid) = *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner()) {
+                        command.set_default_pid(sub_pid);
+                    }
                     let st = state.clone();
                     let tx = reply_tx.clone();
                     tokio::spawn(async move {
@@ -910,7 +946,18 @@ async fn media_by_id_handler(
     }
     let safe = sanitize_filename(&id);
     let candidate = PathBuf::from(UPLOAD_DIR).join(&safe);
-    serve_local_file(&candidate).await
+    let canon = match tokio::fs::canonicalize(&candidate).await {
+        Ok(p) => p,
+        Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+    };
+    let root = match tokio::fs::canonicalize(UPLOAD_DIR).await {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+    };
+    if !canon.starts_with(&root) {
+        return (StatusCode::FORBIDDEN, "Invalid media path").into_response();
+    }
+    serve_local_file(&canon).await
 }
 
 async fn media_file_handler(
@@ -942,7 +989,14 @@ async fn serve_local_file(path: &Path) -> Response {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
             let ct = guess_content_type(path);
-            ([(header::CONTENT_TYPE, ct)], bytes).into_response()
+            (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                bytes,
+            )
+                .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "File not found").into_response(),
     }
@@ -957,7 +1011,7 @@ async fn mcp_http_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(req): Json<Value>,
-) -> impl IntoResponse {
+) -> Response {
     if !check_auth(&state.token, &headers, q.token.as_deref()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -966,10 +1020,14 @@ async fn mcp_http_handler(
                 "id": req.get("id").cloned().unwrap_or(Value::Null),
                 "error": {"code": -32001, "message": "Unauthorized"}
             })),
-        );
+        )
+            .into_response();
     }
 
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    // JSON-RPC notifications (e.g. notifications/initialized) omit `id` and expect 202 Accepted
+    let Some(id) = req.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -1024,5 +1082,5 @@ async fn mcp_http_handler(
         }),
     };
 
-    (StatusCode::OK, Json(resp))
+    (StatusCode::OK, Json(resp)).into_response()
 }

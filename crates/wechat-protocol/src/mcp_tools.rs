@@ -14,7 +14,7 @@ fn tool(name: &str, description: &str, schema: Value, read_only: bool, destructi
     })
 }
 
-/// Complete MCP tool catalog (all 29 tools: 15 upstream + 14 new).
+/// Complete MCP tool catalog (all 31 tools).
 pub fn all_mcp_tools() -> Vec<Value> {
     vec![
         // ── Diagnostics & Multi-Instance ──

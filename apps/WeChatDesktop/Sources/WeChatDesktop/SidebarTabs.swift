@@ -254,12 +254,16 @@ struct ContactsTabView: View {
                         Task {
                             _ = await client.invoke(tool: "manage_contact", args: [
                                 "chat_name": contact.name,
-                                "action": "star",
+                                "action": contact.is_starred ? "unstar" : "star",
                                 "confirm": true
                             ])
+                            await client.loadContacts()
                         }
                     } label: {
-                        Label("Star Contact", systemImage: "star")
+                        Label(
+                            contact.is_starred ? "Unstar Contact" : "Star Contact",
+                            systemImage: contact.is_starred ? "star.slash" : "star"
+                        )
                     }
                     .buttonStyle(.bordered)
 
@@ -270,6 +274,7 @@ struct ContactsTabView: View {
                                 "action": "block",
                                 "confirm": true
                             ])
+                            await client.loadContacts()
                         }
                     } label: {
                         Label("Block", systemImage: "hand.raised")
@@ -352,19 +357,34 @@ struct ContactsTabView: View {
                                     }
                                 }
                                 Spacer()
-                                Button("Accept") {
-                                    Task {
-                                        _ = await client.invoke(tool: "handle_friend_request", args: [
-                                            "name": req.name,
-                                            "action": "accept",
-                                            "confirm": true
-                                        ])
-                                        await client.loadFriendRequests()
+                                HStack(spacing: 8) {
+                                    Button("Ignore") {
+                                        Task {
+                                            _ = await client.invoke(tool: "handle_friend_request", args: [
+                                                "name": req.name,
+                                                "action": "ignore",
+                                                "confirm": true
+                                            ])
+                                            await client.loadFriendRequests()
+                                        }
                                     }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button("Accept") {
+                                        Task {
+                                            _ = await client.invoke(tool: "handle_friend_request", args: [
+                                                "name": req.name,
+                                                "action": "accept",
+                                                "confirm": true
+                                            ])
+                                            await client.loadFriendRequests()
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(WeChatTheme.green)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(WeChatTheme.green)
-                                .controlSize(.small)
                             }
                             .padding(.horizontal, 24)
                             .padding(.vertical, 12)
@@ -609,6 +629,16 @@ struct MomentsTabView: View {
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
 
+                if item.media_count > 0 {
+                    Label("\(item.media_count) photo\(item.media_count == 1 ? "" : "s") / media", systemImage: "photo.on.rectangle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(WeChatTheme.subtleSurface)
+                        .cornerRadius(4)
+                }
+
                 HStack {
                     Text(item.time ?? "")
                         .font(.system(size: 11.5))
@@ -640,6 +670,45 @@ struct MomentsTabView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(WeChatTheme.linkBlue)
                     }
+                }
+
+                // Likes & Comments Feed (Official WeChat Moments style)
+                if !item.likes.isEmpty || !item.comments.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !item.likes.isEmpty {
+                            HStack(alignment: .top, spacing: 5) {
+                                Image(systemName: "heart")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(WeChatTheme.linkBlue)
+                                    .padding(.top, 2)
+                                Text(item.likes.joined(separator: ", "))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(WeChatTheme.linkBlue)
+                            }
+                        }
+                        if !item.likes.isEmpty && !item.comments.isEmpty {
+                            Divider()
+                        }
+                        ForEach(item.comments) { comment in
+                            HStack(alignment: .top, spacing: 3) {
+                                Text(comment.author)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(WeChatTheme.linkBlue)
+                                + (comment.reply_to.map {
+                                    Text(" replied ").font(.system(size: 12)).foregroundStyle(.secondary)
+                                    + Text($0).font(.system(size: 12, weight: .semibold)).foregroundStyle(WeChatTheme.linkBlue)
+                                } ?? Text(""))
+                                + Text(": \(comment.text)")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(WeChatTheme.subtleSurface)
+                    .cornerRadius(4)
                 }
 
                 // Inline comment composer

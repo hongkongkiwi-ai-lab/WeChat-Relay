@@ -64,9 +64,23 @@ let sizes: [(Int, String)] = [
 
 func drawIcon(size: Int) -> Data {
     let s = CGFloat(size)
-    let img = NSImage(size: NSSize(width: s, height: s))
-    img.lockFocus()
-    let ctx = NSGraphicsContext.current!.cgContext
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: size,
+        pixelsHigh: size,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ), let gctx = NSGraphicsContext(bitmapImageRep: rep) else {
+        fatalError("Failed to create bitmap graphics context")
+    }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = gctx
+    let ctx = gctx.cgContext
 
     // macOS squircle rounded rect with official WeChat green gradient (#07C160 -> #059E4D)
     let pad = s * 0.08
@@ -98,9 +112,7 @@ func drawIcon(size: Int) -> Data {
     NSBezierPath(ovalIn: CGRect(x: s * 0.53, y: s * 0.39, width: eyeR * 0.85, height: eyeR * 0.85)).fill()
     NSBezierPath(ovalIn: CGRect(x: s * 0.64, y: s * 0.39, width: eyeR * 0.85, height: eyeR * 0.85)).fill()
 
-    img.unlockFocus()
-    let tiff = img.tiffRepresentation!
-    let rep = NSBitmapImageRep(data: tiff)!
+    NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
 }
 
@@ -159,9 +171,24 @@ codesign --force --deep --sign - "$APP_BUNDLE"
 
 if [[ "$BUILD_DMG" == "true" ]]; then
   DMG_PATH="$DIST_DIR/WeChatDesktop.dmg"
+  DMG_STAGING="$DIST_DIR/dmg_staging"
   echo "==> Creating DMG at $DMG_PATH..."
-  rm -f "$DMG_PATH"
-  hdiutil create -volname "WeChatDesktop" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH"
+  rm -rf "$DMG_STAGING" "$DMG_PATH"
+  mkdir -p "$DMG_STAGING"
+  cp -R "$APP_BUNDLE" "$DMG_STAGING/WeChatDesktop.app"
+  ln -s /Applications "$DMG_STAGING/Applications"
+  for attempt in 1 2 3; do
+    if hdiutil create -volname "WeChatDesktop" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_PATH"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      rm -rf "$DMG_STAGING"
+      exit 1
+    fi
+    echo "hdiutil busy, retrying ($attempt/3)..."
+    sleep 3
+  done
+  rm -rf "$DMG_STAGING"
 fi
 
 if [[ "$INSTALL_TO_APPS" == "true" ]]; then

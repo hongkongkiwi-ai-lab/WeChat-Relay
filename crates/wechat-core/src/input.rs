@@ -96,9 +96,9 @@ pub fn scroll_local(
 
 pub fn press_key(win: &NativeWindow, keycode: u16, flags: u64) -> Result<()> {
     ensure_accessibility()?;
-    ffi::post_key_event(win.pid, keycode, true, flags, true);
+    ffi::post_key_event(win.pid, win.window_id, keycode, true, flags, true);
     sleep_ms(18);
-    ffi::post_key_event(win.pid, keycode, false, flags, true);
+    ffi::post_key_event(win.pid, win.window_id, keycode, false, flags, true);
     sleep_ms(22);
     Ok(())
 }
@@ -109,7 +109,7 @@ pub fn type_text(win: &NativeWindow, text: &str) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    if !ffi::post_unicode_text(win.pid, text, true) {
+    if !ffi::post_unicode_text(win.pid, win.window_id, text, true) {
         return Err(WeChatError::new(
             "input_failed",
             "Failed to post Unicode text to WeChat.",
@@ -119,36 +119,30 @@ pub fn type_text(win: &NativeWindow, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Paste text using clipboard (preserving previous clipboard contents).
+/// Paste text using clipboard (preserving all previous clipboard items/types).
 pub fn paste_text(win: &NativeWindow, text: &str) -> Result<()> {
     ensure_accessibility()?;
-    let saved = ffi::clipboard_get_text();
+    let _guard = ffi::ClipboardGuard::capture();
     ffi::clipboard_set_text(text);
-    sleep_ms(25);
+    sleep_ms(35);
     press_key(win, KEY_V, FLAG_COMMAND)?;
-    sleep_ms(60);
-    if let Some(prev) = saved {
-        ffi::clipboard_set_text(&prev);
-    }
+    sleep_ms(180);
     Ok(())
 }
 
 /// Paste files/images into the active WeChat composer via NSPasteboard file URLs + Cmd+V.
 pub fn paste_files(win: &NativeWindow, paths: &[String]) -> Result<()> {
     ensure_accessibility()?;
-    let saved = ffi::clipboard_get_text();
+    let _guard = ffi::ClipboardGuard::capture();
     if !ffi::clipboard_set_files(paths) {
         return Err(WeChatError::new(
             "clipboard_file_error",
             "Failed to write file paths to macOS clipboard.",
         ));
     }
-    sleep_ms(40);
+    sleep_ms(50);
     press_key(win, KEY_V, FLAG_COMMAND)?;
-    sleep_ms(120);
-    if let Some(prev) = saved {
-        ffi::clipboard_set_text(&prev);
-    }
+    sleep_ms(260);
     Ok(())
 }
 
@@ -191,10 +185,20 @@ pub fn open_chat_by_name(win: &NativeWindow, chat_name: &str) -> Result<String> 
     // Verify opened chat header via OCR
     let after = WindowSnapshot::capture(win.clone(), false)?;
     let after_layout = MainWindowLayout::detect(&after);
-    let opened = detect_active_chat_title(&after, &after_layout)
-        .unwrap_or_else(|| target.to_string());
+    if let Some(opened) = detect_active_chat_title(&after, &after_layout) {
+        if !titles_match(&opened, target) {
+            return Err(WeChatError::new(
+                "chat_not_found",
+                format!(
+                    "Requested chat '{}' did not open (active header is '{}').",
+                    target, opened
+                ),
+            ));
+        }
+        return Ok(opened);
+    }
 
-    Ok(opened)
+    Ok(target.to_string())
 }
 
 /// Find a text box matching `query` inside a region via OCR and return its rect.
@@ -215,7 +219,7 @@ pub fn find_ocr_target(
         return None;
     }
     // Order bottom-to-top (newest first) for chat message targeting
-    matches.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap());
+    matches.sort_by(|a, b| b.y.total_cmp(&a.y));
     let idx = occurrence.saturating_sub(1);
     matches.get(idx).copied()
 }
@@ -226,7 +230,23 @@ pub fn titles_match(actual: &str, target: &str) -> bool {
     if a.is_empty() || t.is_empty() {
         return false;
     }
-    a == t || a.starts_with(&t) || t.starts_with(&a)
+    if a == t {
+        return true;
+    }
+    // Only allow prefix matching when one side is ellipsized by the narrow WeChat header
+    if let Some(prefix) = a.strip_suffix("...").or_else(|| a.strip_suffix('…')) {
+        let p = prefix.trim();
+        if !p.is_empty() && t.starts_with(p) {
+            return true;
+        }
+    }
+    if let Some(prefix) = t.strip_suffix("...").or_else(|| t.strip_suffix('…')) {
+        let p = prefix.trim();
+        if !p.is_empty() && a.starts_with(p) {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize_title(s: &str) -> String {

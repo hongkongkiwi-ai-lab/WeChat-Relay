@@ -74,42 +74,46 @@ impl RelayCache {
     }
 
     pub fn upsert_chats(&self, pid: i32, chats: &[ChatSession]) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
         let now = Utc::now().to_rfc3339();
-        let mut stmt = conn.prepare(
-            "INSERT INTO cached_chats
-             (pid, name, unread, unread_count, muted, pinned, mentioned_me, has_draft, time, preview, is_active, sort_order, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(pid, name) DO UPDATE SET
-                 unread = excluded.unread,
-                 unread_count = excluded.unread_count,
-                 muted = excluded.muted,
-                 pinned = excluded.pinned,
-                 mentioned_me = excluded.mentioned_me,
-                 has_draft = excluded.has_draft,
-                 time = excluded.time,
-                 preview = excluded.preview,
-                 is_active = excluded.is_active,
-                 sort_order = excluded.sort_order,
-                 updated_at = excluded.updated_at",
-        )?;
-        for (idx, c) in chats.iter().enumerate() {
-            stmt.execute(params![
-                pid,
-                c.name,
-                c.unread as i32,
-                c.unread_count.map(|v| v as i64),
-                c.muted as i32,
-                c.pinned as i32,
-                c.mentioned_me as i32,
-                c.has_draft as i32,
-                c.time,
-                c.preview,
-                c.is_active as i32,
-                idx as i64,
-                now,
-            ])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO cached_chats
+                 (pid, name, unread, unread_count, muted, pinned, mentioned_me, has_draft, time, preview, is_active, sort_order, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(pid, name) DO UPDATE SET
+                     unread = excluded.unread,
+                     unread_count = excluded.unread_count,
+                     muted = excluded.muted,
+                     pinned = excluded.pinned,
+                     mentioned_me = excluded.mentioned_me,
+                     has_draft = excluded.has_draft,
+                     time = excluded.time,
+                     preview = excluded.preview,
+                     is_active = excluded.is_active,
+                     sort_order = excluded.sort_order,
+                     updated_at = excluded.updated_at",
+            )?;
+            for (idx, c) in chats.iter().enumerate() {
+                stmt.execute(params![
+                    pid,
+                    c.name,
+                    c.unread as i32,
+                    c.unread_count.map(|v| v as i64),
+                    c.muted as i32,
+                    c.pinned as i32,
+                    c.mentioned_me as i32,
+                    c.has_draft as i32,
+                    c.time,
+                    c.preview,
+                    c.is_active as i32,
+                    idx as i64,
+                    now,
+                ])?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -120,51 +124,55 @@ impl RelayCache {
         chat_name: &str,
         messages: &[ChatMessage],
     ) -> rusqlite::Result<Vec<ChatMessage>> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
         let now = Utc::now().to_rfc3339();
         let mut newly_added = Vec::new();
-        let mut stmt = conn.prepare(
-            "INSERT OR IGNORE INTO cached_messages
-             (pid, chat_name, dedup_key, sender, sender_name, text, msg_type, time, is_voice, voice_transcribed, voice_duration_sec, quoted_text, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        )?;
-        for m in messages {
-            let sender_str = match m.sender {
-                MessageSender::SelfUser => "SELF",
-                MessageSender::Other => "OTHER",
-                MessageSender::System => "SYSTEM",
-            };
-            let dedup_key = format!(
-                "{}|{}|{}|{}",
-                sender_str,
-                m.sender_name.as_deref().unwrap_or(""),
-                m.time.as_deref().unwrap_or(""),
-                m.text.trim()
-            );
-            let changed = stmt.execute(params![
-                pid,
-                chat_name,
-                dedup_key,
-                sender_str,
-                m.sender_name,
-                m.text,
-                m.msg_type,
-                m.time,
-                m.is_voice.unwrap_or(false) as i32,
-                m.voice_transcribed.unwrap_or(false) as i32,
-                m.voice_duration_sec.map(|v| v as i64),
-                m.quoted_text,
-                now,
-            ])?;
-            if changed > 0 {
-                newly_added.push(m.clone());
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO cached_messages
+                 (pid, chat_name, dedup_key, sender, sender_name, text, msg_type, time, is_voice, voice_transcribed, voice_duration_sec, quoted_text, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for m in messages {
+                let sender_str = match m.sender {
+                    MessageSender::SelfUser => "SELF",
+                    MessageSender::Other => "OTHER",
+                    MessageSender::System => "SYSTEM",
+                };
+                let dedup_key = format!(
+                    "{}|{}|{}|{}",
+                    sender_str,
+                    m.sender_name.as_deref().unwrap_or(""),
+                    m.time.as_deref().unwrap_or(""),
+                    m.text.trim()
+                );
+                let changed = stmt.execute(params![
+                    pid,
+                    chat_name,
+                    dedup_key,
+                    sender_str,
+                    m.sender_name,
+                    m.text,
+                    m.msg_type,
+                    m.time,
+                    m.is_voice.unwrap_or(false) as i32,
+                    m.voice_transcribed.unwrap_or(false) as i32,
+                    m.voice_duration_sec.map(|v| v as i64),
+                    m.quoted_text,
+                    now,
+                ])?;
+                if changed > 0 {
+                    newly_added.push(m.clone());
+                }
             }
         }
+        tx.commit()?;
         Ok(newly_added)
     }
 
     pub fn get_chats(&self, pid: Option<i32>) -> rusqlite::Result<Vec<ChatSession>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         if let Some(p) = pid {
             let mut stmt = conn.prepare(
@@ -195,7 +203,7 @@ impl RelayCache {
         limit: usize,
         offset: usize,
     ) -> rusqlite::Result<Vec<ChatMessage>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows_vec = Vec::new();
         if let Some(p) = pid {
             let mut stmt = conn.prepare(
@@ -233,14 +241,19 @@ impl RelayCache {
         query: &str,
         limit: usize,
     ) -> rusqlite::Result<Vec<SearchHit>> {
-        let conn = self.conn.lock().unwrap();
-        let pattern = format!("%{}%", query.trim());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let escaped = query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{}%", escaped);
         let mut out = Vec::new();
         if let Some(p) = pid {
             let mut stmt = conn.prepare(
                 "SELECT chat_name, sender, sender_name, text, time, msg_type
                  FROM cached_messages
-                 WHERE pid = ?1 AND (text LIKE ?2 OR chat_name LIKE ?2)
+                 WHERE pid = ?1 AND (text LIKE ?2 ESCAPE '\\' OR chat_name LIKE ?2 ESCAPE '\\')
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![p, pattern, limit as i64], map_search_row)?;
@@ -251,7 +264,7 @@ impl RelayCache {
             let mut stmt = conn.prepare(
                 "SELECT chat_name, sender, sender_name, text, time, msg_type
                  FROM cached_messages
-                 WHERE text LIKE ?1 OR chat_name LIKE ?1
+                 WHERE text LIKE ?1 ESCAPE '\\' OR chat_name LIKE ?1 ESCAPE '\\'
                  ORDER BY id DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![pattern, limit as i64], map_search_row)?;
@@ -263,7 +276,7 @@ impl RelayCache {
     }
 
     pub fn stats(&self) -> rusqlite::Result<CacheStats> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let total_chats: i64 =
             conn.query_row("SELECT COUNT(*) FROM cached_chats", [], |r| r.get(0))?;
         let total_messages: i64 =

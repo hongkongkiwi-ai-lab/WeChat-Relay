@@ -55,8 +55,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" \
-            dist/WeChatDesktop.dmg \
-            dist/wechat-relay-macos-arm64.tar.gz \
-            --title "WeChat-Relay $TAG" \
-            --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/WeChatDesktop.dmg \
+              dist/wechat-relay-macos-arm64.tar.gz \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/WeChatDesktop.dmg \
+              dist/wechat-relay-macos-arm64.tar.gz \
+              --title "WeChat-Relay $TAG" \
+              --generate-notes
+          fi

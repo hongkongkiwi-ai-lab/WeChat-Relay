@@ -351,10 +351,10 @@ struct ChatDetailView: View {
                             .padding(.vertical, 12)
                         }
                         .background(WeChatTheme.chatCanvas)
-                        .onChange(of: client.messages.count) { _, _ in
-                            if let last = client.messages.last {
+                        .onChange(of: client.messages.last?.id) { _, lastId in
+                            if let lastId {
                                 withAnimation(.easeOut(duration: 0.15)) {
-                                    proxy.scrollTo(last.id, anchor: .bottom)
+                                    proxy.scrollTo(lastId, anchor: .bottom)
                                 }
                             }
                         }
@@ -431,6 +431,17 @@ struct ChatDetailView: View {
                         }
                         .buttonStyle(.borderless)
                         .help("Send Image / Video")
+
+                        Button {
+                            pasteClipboardImage()
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                                .font(.system(size: 15.5))
+                                .foregroundStyle(.primary.opacity(0.65))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Paste & Send Clipboard Image (Cmd+Shift+V)")
+                        .keyboardShortcut("v", modifiers: [.command, .shift])
 
                         Button {
                             showChatHistoryPopover.toggle()
@@ -609,8 +620,47 @@ struct ChatDetailView: View {
     private func sendDraft() {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // Parse @All / @所有人 and @Username mentions from the draft
+        var mentionAll = false
+        var mentionUsers: [String] = []
+        if trimmed.contains("@All") || trimmed.contains("@all") || trimmed.contains("@所有人") {
+            mentionAll = true
+        }
+        let tokens = trimmed.components(separatedBy: .whitespacesAndNewlines)
+        for tok in tokens where tok.hasPrefix("@") && tok.count > 1 {
+            let name = String(tok.dropFirst())
+            if name.lowercased() != "all" && name != "所有人" {
+                mentionUsers.append(name)
+            }
+        }
         draftText = ""
-        Task { await client.sendText(trimmed) }
+        Task { await client.sendText(trimmed, mentionUsers: mentionUsers, mentionAll: mentionAll) }
+    }
+
+    private func pasteClipboardImage() {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            for url in urls {
+                Task { await client.sendUploadedFile(url) }
+            }
+            return
+        }
+        guard let img = NSImage(pasteboard: pb),
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            client.lastError = "No image or file found on clipboard"
+            return
+        }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wechat_paste_\(Int(Date().timeIntervalSince1970)).png")
+        do {
+            try png.write(to: tmp)
+            Task { await client.sendUploadedFile(tmp) }
+        } catch {
+            client.lastError = "Failed to save clipboard image: \(error.localizedDescription)"
+        }
     }
 
     private func pickAndSendFile(imagesOnly: Bool) {
@@ -643,16 +693,28 @@ struct ChatDetailView: View {
     }
 
     private func handleDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
-        for provider in providers {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                if let url {
+        var handled = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            handled = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedURL: URL?
+                if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let url = item as? URL {
+                    resolvedURL = url
+                } else if let str = item as? String {
+                    resolvedURL = URL(string: str)
+                } else {
+                    resolvedURL = nil
+                }
+                if let url = resolvedURL {
                     Task { @MainActor in
                         await client.sendUploadedFile(url)
                     }
                 }
             }
         }
-        return true
+        return handled
     }
 
     private func downloadMediaForMessage(_ msg: ChatMessage) async {

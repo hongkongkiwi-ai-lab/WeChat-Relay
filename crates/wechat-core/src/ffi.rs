@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_void};
 use std::ptr;
 
 use wechat_protocol::Rect;
@@ -52,6 +52,17 @@ unsafe extern "C" {
         out_height: *mut u32,
         out_len: *mut usize,
     ) -> bool;
+    fn wm_capture_region_rgba(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        retina: bool,
+        out_rgba: *mut *mut u8,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_len: *mut usize,
+    ) -> bool;
     fn wm_free_bytes(ptr: *mut u8);
 
     fn wm_ocr_rgba(
@@ -90,17 +101,25 @@ unsafe extern "C" {
 
     fn wm_post_key_event(
         pid: i32,
+        window_id: u32,
         keycode: u16,
         key_down: bool,
         flags: u64,
         routed: bool,
     ) -> bool;
 
-    fn wm_post_unicode_text(pid: i32, utf8_text: *const c_char, routed: bool) -> bool;
+    fn wm_post_unicode_text(
+        pid: i32,
+        window_id: u32,
+        utf8_text: *const c_char,
+        routed: bool,
+    ) -> bool;
 
     fn wm_clipboard_get_text() -> *mut c_char;
     fn wm_clipboard_set_text(utf8_text: *const c_char) -> bool;
     fn wm_clipboard_set_files(paths: *const *const c_char, count: usize) -> bool;
+    fn wm_clipboard_snapshot() -> *mut c_void;
+    fn wm_clipboard_restore(snapshot: *mut c_void);
     fn wm_free_string(s: *mut c_char);
 
     fn wm_ax_get_window_title(pid: i32, window_id: u32) -> *mut c_char;
@@ -259,6 +278,44 @@ pub fn capture_window_rgba(window_id: u32, retina: bool) -> Option<(Vec<u8>, u32
     }
 }
 
+pub fn capture_region_rgba(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    retina: bool,
+) -> Option<(Vec<u8>, u32, u32)> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut ptr_bytes: *mut u8 = ptr::null_mut();
+        let mut out_w: u32 = 0;
+        let mut out_h: u32 = 0;
+        let mut len: usize = 0;
+        let ok = wm_capture_region_rgba(
+            x,
+            y,
+            width,
+            height,
+            retina,
+            &mut ptr_bytes,
+            &mut out_w,
+            &mut out_h,
+            &mut len,
+        );
+        if !ok || ptr_bytes.is_null() || len == 0 {
+            return None;
+        }
+        let vec = std::slice::from_raw_parts(ptr_bytes, len).to_vec();
+        wm_free_bytes(ptr_bytes);
+        Some((vec, out_w, out_h))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y, width, height, retina);
+        None
+    }
+}
+
 pub fn ocr_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<OcrTextBox> {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -269,7 +326,11 @@ pub fn ocr_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<OcrTextBox> {
         let mut ptr_boxes: *mut WmOcrBox = ptr::null_mut();
         let mut count: usize = 0;
         let ok = wm_ocr_rgba(rgba.as_ptr(), width, height, &mut ptr_boxes, &mut count);
-        if !ok || ptr_boxes.is_null() || count == 0 {
+        if !ok || ptr_boxes.is_null() {
+            return Vec::new();
+        }
+        if count == 0 {
+            wm_free_ocr_boxes(ptr_boxes, 0);
             return Vec::new();
         }
         let slice = std::slice::from_raw_parts(ptr_boxes, count);
@@ -298,6 +359,7 @@ pub fn ocr_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<OcrTextBox> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn post_mouse_event(
     pid: i32,
     window_id: u32,
@@ -343,6 +405,7 @@ pub fn post_mouse_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn post_scroll_event(
     pid: i32,
     window_id: u32,
@@ -371,6 +434,7 @@ pub fn post_scroll_event(
 
 pub fn post_key_event(
     pid: i32,
+    window_id: u32,
     keycode: u16,
     key_down: bool,
     flags: u64,
@@ -378,27 +442,58 @@ pub fn post_key_event(
 ) -> bool {
     #[cfg(target_os = "macos")]
     unsafe {
-        wm_post_key_event(pid, keycode, key_down, flags, routed)
+        wm_post_key_event(pid, window_id, keycode, key_down, flags, routed)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, keycode, key_down, flags, routed);
+        let _ = (pid, window_id, keycode, key_down, flags, routed);
         false
     }
 }
 
-pub fn post_unicode_text(pid: i32, text: &str, routed: bool) -> bool {
+pub fn post_unicode_text(pid: i32, window_id: u32, text: &str, routed: bool) -> bool {
     #[cfg(target_os = "macos")]
     unsafe {
         match CString::new(text) {
-            Ok(c) => wm_post_unicode_text(pid, c.as_ptr(), routed),
+            Ok(c) => wm_post_unicode_text(pid, window_id, c.as_ptr(), routed),
             Err(_) => false,
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, text, routed);
+        let _ = (pid, window_id, text, routed);
         false
+    }
+}
+
+/// RAII guard that snapshots all NSPasteboard items/types and restores them on Drop.
+pub struct ClipboardGuard {
+    #[cfg(target_os = "macos")]
+    ptr: *mut c_void,
+}
+
+impl ClipboardGuard {
+    pub fn capture() -> Self {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            Self {
+                ptr: wm_clipboard_snapshot(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self {}
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            if !self.ptr.is_null() {
+                wm_clipboard_restore(self.ptr);
+                self.ptr = ptr::null_mut();
+            }
+        }
     }
 }
 

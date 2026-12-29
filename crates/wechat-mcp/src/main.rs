@@ -80,13 +80,23 @@ impl Backend {
                     req = req.bearer_auth(t);
                 }
                 match req.send().await {
-                    Ok(resp) => match resp.json::<ToolResponse>().await {
-                        Ok(tr) => tr,
-                        Err(e) => ToolResponse::err(
-                            "relay_decode_error",
-                            format!("Failed to decode relay response: {}", e),
-                        ),
-                    },
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if !status.is_success() {
+                            let body = resp.text().await.unwrap_or_default();
+                            return ToolResponse::err(
+                                "relay_http_error",
+                                format!("wechat-relay returned HTTP {}: {}", status, body),
+                            );
+                        }
+                        match resp.json::<ToolResponse>().await {
+                            Ok(tr) => tr,
+                            Err(e) => ToolResponse::err(
+                                "relay_decode_error",
+                                format!("Failed to decode relay response: {}", e),
+                            ),
+                        }
+                    }
                     Err(e) => ToolResponse::err(
                         "relay_unreachable",
                         format!("Failed to reach wechat-relay at {}: {}", url, e),
@@ -111,11 +121,18 @@ async fn main() {
 
     let args = Args::parse();
     let backend = match args.relay {
-        Some(base_url) => Backend::Remote {
-            client: reqwest::Client::new(),
-            base_url,
-            token: args.token,
-        },
+        Some(base_url) => {
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(90))
+                .build()
+                .expect("failed to build HTTP client");
+            Backend::Remote {
+                client,
+                base_url,
+                token: args.token,
+            }
+        }
         None => Backend::Local(Arc::new(WeChatEngine::new())),
     };
 
@@ -160,7 +177,7 @@ async fn main() {
                         "name": "wechat-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Rust WeChat MCP server (29 tools). Supports local macOS WeChat automation and remote wechat-relay mode. Always dry-run destructive actions first."
+                    "instructions": "Rust WeChat MCP server (31 tools). Supports local macOS WeChat automation and remote wechat-relay mode. Always dry-run destructive actions first."
                 })),
                 error: None,
             },

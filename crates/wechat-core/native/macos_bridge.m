@@ -13,7 +13,7 @@
 
 // Private CoreGraphics / SkyLight / ApplicationServices symbols loaded dynamically
 typedef CGImageRef (*fn_CGWindowListCreateImage)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
-typedef void (*fn_CGEventSetWindowLocation)(CGEventRef, double, double);
+typedef void (*fn_CGEventSetWindowLocation)(CGEventRef, CGPoint);
 typedef int32_t (*fn_GetProcessForPID)(int32_t, uint32_t[2]);
 typedef int32_t (*fn_GetProcessPID)(const uint32_t[2], int32_t *);
 typedef int32_t (*fn_SLPSPostEventRecordTo)(uint32_t[2], uint8_t *);
@@ -222,59 +222,14 @@ int32_t wm_post_slps_window_focus(int32_t pid, uint32_t window_id, bool active) 
     return s_slps_post(psn, raw);
 }
 
-bool wm_capture_window_rgba(
-    uint32_t window_id,
-    bool retina,
+static bool wm_cgimage_to_rgba(
+    CGImageRef image,
     uint8_t **out_rgba,
     uint32_t *out_width,
     uint32_t *out_height,
     size_t *out_len
 ) {
-    if (!out_rgba || !out_width || !out_height || !out_len) return false;
-    *out_rgba = NULL;
-    *out_width = 0;
-    *out_height = 0;
-    *out_len = 0;
-
-    wm_load_private_symbols();
-    CGWindowImageOption opts = kCGWindowImageBoundsIgnoreFraming;
-    if (!retina) {
-        opts |= kCGWindowImageNominalResolution;
-    }
-    CGImageRef image = NULL;
-    if (s_cg_capture_window) {
-        image = s_cg_capture_window(
-            CGRectNull,
-            kCGWindowListOptionIncludingWindow,
-            (CGWindowID)window_id,
-            opts
-        );
-    }
-    // Fallback to /usr/sbin/screencapture -x -o -l <window_id> if CGWindowListCreateImage is unavailable
-    if (!image) {
-        @autoreleasepool {
-            NSString *tmpPath = [NSTemporaryDirectory()
-                stringByAppendingPathComponent:[NSString stringWithFormat:@"wechat_cap_%u_%d.png", window_id, getpid()]];
-            NSTask *task = [[NSTask alloc] init];
-            task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
-            task.arguments = @[@"-x", @"-o", @"-l", [NSString stringWithFormat:@"%u", window_id], tmpPath];
-            NSError *err = nil;
-            if ([task launchAndReturnError:&err]) {
-                [task waitUntilExit];
-                if (task.terminationStatus == 0) {
-                    NSURL *fileUrl = [NSURL fileURLWithPath:tmpPath];
-                    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileUrl, NULL);
-                    if (src) {
-                        image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-                        CFRelease(src);
-                    }
-                }
-            }
-            [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-        }
-    }
     if (!image) return false;
-
     size_t width = CGImageGetWidth(image);
     size_t height = CGImageGetHeight(image);
     if (width == 0 || height == 0) {
@@ -317,6 +272,122 @@ bool wm_capture_window_rgba(
     *out_height = (uint32_t)height;
     *out_len = totalBytes;
     return true;
+}
+
+bool wm_capture_window_rgba(
+    uint32_t window_id,
+    bool retina,
+    uint8_t **out_rgba,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    size_t *out_len
+) {
+    if (!out_rgba || !out_width || !out_height || !out_len) return false;
+    *out_rgba = NULL;
+    *out_width = 0;
+    *out_height = 0;
+    *out_len = 0;
+
+    wm_load_private_symbols();
+    CGWindowImageOption opts = kCGWindowImageBoundsIgnoreFraming;
+    if (!retina) {
+        opts |= kCGWindowImageNominalResolution;
+    }
+    CGImageRef image = NULL;
+    if (s_cg_capture_window) {
+        image = s_cg_capture_window(
+            CGRectNull,
+            kCGWindowListOptionIncludingWindow,
+            (CGWindowID)window_id,
+            opts
+        );
+    }
+    // Fallback to /usr/sbin/screencapture -x -o -l <window_id> if CGWindowListCreateImage is unavailable
+    if (!image) {
+        @autoreleasepool {
+            NSString *tmpPath = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSString stringWithFormat:@"wechat_cap_%u_%d_%u.png", window_id, getpid(), arc4random()]];
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+            task.arguments = @[@"-x", @"-o", @"-l", [NSString stringWithFormat:@"%u", window_id], tmpPath];
+            NSError *err = nil;
+            if ([task launchAndReturnError:&err]) {
+                [task waitUntilExit];
+                if (task.terminationStatus == 0) {
+                    NSURL *fileUrl = [NSURL fileURLWithPath:tmpPath];
+                    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileUrl, NULL);
+                    if (src) {
+                        image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+                        CFRelease(src);
+                    }
+                }
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+        }
+    }
+    return wm_cgimage_to_rgba(image, out_rgba, out_width, out_height, out_len);
+}
+
+bool wm_capture_region_rgba(
+    double x,
+    double y,
+    double width,
+    double height,
+    bool retina,
+    uint8_t **out_rgba,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    size_t *out_len
+) {
+    if (!out_rgba || !out_width || !out_height || !out_len || width <= 1.0 || height <= 1.0) return false;
+    *out_rgba = NULL;
+    *out_width = 0;
+    *out_height = 0;
+    *out_len = 0;
+
+    wm_load_private_symbols();
+    CGWindowImageOption opts = kCGWindowImageBoundsIgnoreFraming;
+    if (!retina) {
+        opts |= kCGWindowImageNominalResolution;
+    }
+    CGRect rect = CGRectMake(x, y, width, height);
+    CGImageRef image = NULL;
+    if (s_cg_capture_window) {
+        image = s_cg_capture_window(
+            rect,
+            kCGWindowListOptionOnScreenOnly,
+            kCGNullWindowID,
+            opts
+        );
+    }
+    if (!image) {
+        @autoreleasepool {
+            NSString *tmpPath = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSString stringWithFormat:@"wechat_reg_%d_%u.png", getpid(), arc4random()]];
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
+            task.arguments = @[
+                @"-x",
+                @"-R",
+                [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.0f", x, y, width, height],
+                tmpPath
+            ];
+            NSError *err = nil;
+            if ([task launchAndReturnError:&err]) {
+                [task waitUntilExit];
+                if (task.terminationStatus == 0) {
+                    NSURL *fileUrl = [NSURL fileURLWithPath:tmpPath];
+                    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileUrl, NULL);
+                    if (src) {
+                        image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+                        CFRelease(src);
+                    }
+                }
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+        }
+    }
+    return wm_cgimage_to_rgba(image, out_rgba, out_width, out_height, out_len);
 }
 
 void wm_free_bytes(uint8_t *ptr) {
@@ -406,6 +477,13 @@ bool wm_ocr_rgba(
             outIdx++;
         }
 
+        if (outIdx == 0) {
+            free(boxes);
+            *out_boxes = NULL;
+            *out_count = 0;
+            return true;
+        }
+
         *out_boxes = boxes;
         *out_count = outIdx;
         return true;
@@ -452,16 +530,14 @@ bool wm_post_mouse_event(
     if (click_count > 0) {
         CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_count);
     }
-    if (flags != 0) {
-        CGEventSetFlags(ev, (CGEventFlags)flags);
-    }
+    CGEventSetFlags(ev, (CGEventFlags)flags);
 
     if (routed && pid > 0) {
         if (window_id > 0) {
             CGEventSetIntegerValueField(ev, (CGEventField)51 /* kCGEventTargetUnixProcessID / window */, (int64_t)window_id);
         }
         if (s_set_win_loc) {
-            s_set_win_loc(ev, local_x, local_y);
+            s_set_win_loc(ev, CGPointMake(local_x, local_y));
         }
         CGEventPostToPid((pid_t)pid, ev);
     } else {
@@ -501,7 +577,7 @@ bool wm_post_scroll_event(
             CGEventSetIntegerValueField(ev, (CGEventField)51, (int64_t)window_id);
         }
         if (s_set_win_loc) {
-            s_set_win_loc(ev, local_x, local_y);
+            s_set_win_loc(ev, CGPointMake(local_x, local_y));
         }
         CGEventPostToPid((pid_t)pid, ev);
     } else {
@@ -514,16 +590,23 @@ bool wm_post_scroll_event(
 
 bool wm_post_key_event(
     int32_t pid,
+    uint32_t window_id,
     uint16_t keycode,
     bool key_down,
     uint64_t flags,
     bool routed
 ) {
+    if (routed && pid > 0 && window_id > 0 && key_down) {
+        wm_post_slps_window_focus(pid, window_id, true);
+    }
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, key_down);
     if (!ev) return false;
     CGEventSetFlags(ev, (CGEventFlags)flags);
 
     if (routed && pid > 0) {
+        if (window_id > 0) {
+            CGEventSetIntegerValueField(ev, (CGEventField)51, (int64_t)window_id);
+        }
         CGEventPostToPid((pid_t)pid, ev);
     } else {
         CGEventPost(kCGHIDEventTap, ev);
@@ -533,27 +616,44 @@ bool wm_post_key_event(
     return true;
 }
 
-bool wm_post_unicode_text(int32_t pid, const char *utf8_text, bool routed) {
+bool wm_post_unicode_text(int32_t pid, uint32_t window_id, const char *utf8_text, bool routed) {
     if (!utf8_text) return false;
     @autoreleasepool {
         NSString *str = [NSString stringWithUTF8String:utf8_text];
-        if (!str || str.length == 0) return true;
+        if (!str) return false;
+        if (str.length == 0) return true;
+
+        if (routed && pid > 0 && window_id > 0) {
+            wm_post_slps_window_focus(pid, window_id, true);
+        }
 
         NSUInteger len = str.length;
         UniChar *buf = (UniChar *)malloc(len * sizeof(UniChar));
         if (!buf) return false;
         [str getCharacters:buf range:NSMakeRange(0, len)];
 
-        // Post in chunks of 16 UTF-16 code units to stay within CGEvent limits
+        // Post in chunks of up to 16 UTF-16 code units without splitting UTF-16 surrogate pairs
         NSUInteger offset = 0;
         while (offset < len) {
             NSUInteger chunk = (len - offset > 16) ? 16 : (len - offset);
+            if (offset + chunk < len) {
+                UniChar last = buf[offset + chunk - 1];
+                if (last >= 0xD800 && last <= 0xDBFF && chunk > 1) {
+                    chunk -= 1;
+                }
+            }
             CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
             CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
             if (down && up) {
+                CGEventSetFlags(down, 0);
+                CGEventSetFlags(up, 0);
                 CGEventKeyboardSetUnicodeString(down, chunk, buf + offset);
                 CGEventKeyboardSetUnicodeString(up, chunk, buf + offset);
                 if (routed && pid > 0) {
+                    if (window_id > 0) {
+                        CGEventSetIntegerValueField(down, (CGEventField)51, (int64_t)window_id);
+                        CGEventSetIntegerValueField(up, (CGEventField)51, (int64_t)window_id);
+                    }
                     CGEventPostToPid((pid_t)pid, down);
                     CGEventPostToPid((pid_t)pid, up);
                 } else {
@@ -608,6 +708,45 @@ bool wm_clipboard_set_files(const char *const *paths, size_t count) {
     }
 }
 
+void *wm_clipboard_snapshot(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *saved = [NSMutableArray array];
+        for (NSPasteboardItem *item in pb.pasteboardItems) {
+            NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
+            for (NSPasteboardType type in item.types) {
+                NSData *data = [item dataForType:type];
+                if (data) {
+                    entry[type] = [data copy];
+                }
+            }
+            if (entry.count > 0) {
+                [saved addObject:entry];
+            }
+        }
+        return (void *)CFBridgingRetain(saved);
+    }
+}
+
+void wm_clipboard_restore(void *snapshot) {
+    if (!snapshot) return;
+    @autoreleasepool {
+        NSArray<NSDictionary<NSPasteboardType, NSData *> *> *saved = CFBridgingRelease(snapshot);
+        if (!saved || saved.count == 0) return;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray arrayWithCapacity:saved.count];
+        for (NSDictionary<NSPasteboardType, NSData *> *entry in saved) {
+            NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+            for (NSPasteboardType type in entry) {
+                [item setData:entry[type] forType:type];
+            }
+            [items addObject:item];
+        }
+        [pb writeObjects:items];
+    }
+}
+
 void wm_free_string(char *s) {
     free(s);
 }
@@ -615,6 +754,7 @@ void wm_free_string(char *s) {
 char *wm_ax_get_window_title(int32_t pid, uint32_t window_id) {
     wm_load_private_symbols();
     if (pid <= 0) return NULL;
+    if (window_id > 0 && !s_ax_get_window) return NULL;
     @autoreleasepool {
         AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
         if (!app) return NULL;

@@ -52,6 +52,17 @@ bool wm_capture_window_rgba(
     uint32_t *out_height,
     size_t *out_len
 );
+bool wm_capture_region_rgba(
+    double x,
+    double y,
+    double width,
+    double height,
+    bool retina,
+    uint8_t **out_rgba,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    size_t *out_len
+);
 void wm_free_bytes(uint8_t *ptr);
 
 // Apple Vision OCR
@@ -93,6 +104,7 @@ bool wm_post_scroll_event(
 
 bool wm_post_key_event(
     int32_t pid,
+    uint32_t window_id,
     uint16_t keycode,
     bool key_down,
     uint64_t flags,
@@ -101,6 +113,7 @@ bool wm_post_key_event(
 
 bool wm_post_unicode_text(
     int32_t pid,
+    uint32_t window_id,
     const char *utf8_text,
     bool routed
 );
@@ -109,6 +122,8 @@ bool wm_post_unicode_text(
 char *wm_clipboard_get_text(void);
 bool wm_clipboard_set_text(const char *utf8_text);
 bool wm_clipboard_set_files(const char *const *paths, size_t count);
+void *wm_clipboard_snapshot(void);
+void wm_clipboard_restore(void *snapshot);
 void wm_free_string(char *s);
 
 // Accessibility

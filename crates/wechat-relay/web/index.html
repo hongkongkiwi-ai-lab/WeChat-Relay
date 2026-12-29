@@ -289,8 +289,11 @@
   let ws = null;
   let pending = new Map();
   let chats = [];
+  let currentMessages = [];
   let activeChat = null;
   let msgOffset = 0;
+  let reconnectDelay = 2000;
+  let isSending = false;
 
   const elDot = document.getElementById("ws-dot");
   const elStatus = document.getElementById("relay-status-text");
@@ -312,21 +315,30 @@
     elStatus.textContent = "Connecting to relay...";
     ws = new WebSocket(wsUrl());
     ws.onopen = () => {
+      reconnectDelay = 2000;
       elDot.classList.add("connected");
       elStatus.textContent = "Connected to WeChat Relay";
       refreshChats();
     };
     ws.onclose = () => {
       elDot.classList.remove("connected");
-      elStatus.textContent = "Disconnected — reconnecting in 2s...";
-      setTimeout(connect, 2000);
+      for (const [id, entry] of pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.resolve({ ok: false, error: "Relay WebSocket disconnected" });
+      }
+      pending.clear();
+      elStatus.textContent = `Disconnected — reconnecting in ${Math.round(reconnectDelay / 1000)}s...`;
+      setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 2, 30000);
     };
     ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.kind === "result" && pending.has(msg.request_id)) {
-        const resolve = pending.get(msg.request_id);
+        const entry = pending.get(msg.request_id);
         pending.delete(msg.request_id);
-        resolve(msg.response);
+        clearTimeout(entry.timer);
+        entry.resolve(msg.response);
       } else if (msg.kind === "event") {
         handleEvent(msg);
       }
@@ -335,17 +347,23 @@
 
   function invoke(tool, args = {}) {
     return new Promise((resolve) => {
-      const request_id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
-      pending.set(request_id, resolve);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          kind: "invoke",
-          request_id,
-          command: { tool, args }
-        }));
-      } else {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
         resolve({ ok: false, error: "Relay WebSocket not connected" });
+        return;
       }
+      const request_id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
+      const timer = setTimeout(() => {
+        if (pending.has(request_id)) {
+          pending.delete(request_id);
+          resolve({ ok: false, error: "Request timed out" });
+        }
+      }, 30000);
+      pending.set(request_id, { resolve, timer });
+      ws.send(JSON.stringify({
+        kind: "invoke",
+        request_id,
+        command: { tool, args }
+      }));
     });
   }
 
@@ -358,10 +376,13 @@
         renderChats();
       }
       if (activeChat && Array.isArray(ev.deltas) && ev.deltas.some(d => d.name === activeChat)) {
-        loadMessages(activeChat, 0);
+        loadMessages(activeChat, 0, false);
       }
+    } else if (ev.type === "new_messages" && ev.chat_name === activeChat && Array.isArray(ev.messages) && ev.messages.length > 0) {
+      currentMessages = currentMessages.concat(ev.messages);
+      renderMessages(currentMessages, true);
     } else if (ev.type === "message_sent" && ev.chat_name === activeChat) {
-      setTimeout(() => loadMessages(activeChat, 0), 300);
+      setTimeout(() => loadMessages(activeChat, 0, false), 300);
     }
   }
 
@@ -438,23 +459,33 @@
   async function selectChat(name) {
     activeChat = name;
     msgOffset = 0;
+    currentMessages = [];
     elTitle.textContent = name;
     renderChats();
-    await loadMessages(name, 0);
+    await loadMessages(name, 0, false);
   }
 
-  async function loadMessages(name, offset) {
+  async function loadMessages(name, offset, appendOlder = false) {
     elStatus.textContent = `Loading messages for ${name}...`;
     const res = await invoke("fetch_messages_by_chat", { chat_name: name, limit: 25, offset });
+    if (activeChat !== name) return;
     if (res.ok && Array.isArray(res.messages)) {
-      elStatus.textContent = `Loaded ${res.messages.length} messages`;
-      renderMessages(res.messages);
+      if (appendOlder) {
+        const prevHeight = elMessages.scrollHeight;
+        currentMessages = res.messages.concat(currentMessages);
+        renderMessages(currentMessages, false);
+        elMessages.scrollTop = elMessages.scrollHeight - prevHeight;
+      } else {
+        currentMessages = res.messages;
+        renderMessages(currentMessages, true);
+      }
+      elStatus.textContent = `Loaded ${currentMessages.length} messages`;
     } else {
       elStatus.textContent = res.error || "Failed to load messages";
     }
   }
 
-  function renderMessages(list) {
+  function renderMessages(list, scrollToBottom = true) {
     elMessages.innerHTML = "";
     for (const m of list) {
       const row = document.createElement("div");
@@ -479,21 +510,27 @@
       }
       elMessages.appendChild(row);
     }
-    elMessages.scrollTop = elMessages.scrollHeight;
+    if (scrollToBottom) {
+      elMessages.scrollTop = elMessages.scrollHeight;
+    }
   }
 
   async function sendMessage() {
     const text = elInput.value.trim();
-    if (!text || !activeChat) return;
-    elInput.value = "";
+    if (!text || !activeChat || isSending) return;
+    isSending = true;
+    const btnSend = document.getElementById("btn-send");
+    btnSend.disabled = true;
     elStatus.textContent = `Sending to ${activeChat}...`;
     const res = await invoke("reply_to_messages_by_chat", {
       chat_name: activeChat,
       messages: [text]
     });
+    isSending = false;
+    btnSend.disabled = false;
     if (res.ok) {
+      elInput.value = "";
       elStatus.textContent = "Sent";
-      await loadMessages(activeChat, 0);
     } else {
       elStatus.textContent = res.error || "Send failed";
     }
@@ -503,8 +540,8 @@
   document.getElementById("btn-refresh").onclick = refreshChats;
   document.getElementById("btn-load-more").onclick = () => {
     if (!activeChat) return;
-    msgOffset += 20;
-    loadMessages(activeChat, msgOffset);
+    msgOffset += 25;
+    loadMessages(activeChat, msgOffset, true);
   };
   document.getElementById("btn-chat-info").onclick = async () => {
     if (!activeChat) return;
@@ -515,7 +552,9 @@
     const t = prompt("Enter Relay Bearer Token (leave empty if none):", token);
     if (t !== null) {
       localStorage.setItem("wechat_relay_token", t.trim());
-      location.reload();
+      const u = new URL(window.location.href);
+      u.searchParams.delete("token");
+      window.location.href = u.toString();
     }
   };
   elSearch.oninput = renderChats;

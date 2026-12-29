@@ -28,7 +28,7 @@ impl FairGuiLock {
 
     pub fn lock(&self) -> FairGuiGuard<'_> {
         let waiter = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.locked && st.waiters.is_empty() {
                 st.locked = true;
                 return FairGuiGuard { lock: self };
@@ -39,16 +39,16 @@ impl FairGuiLock {
         };
 
         let (m, cv) = &*waiter;
-        let mut granted = m.lock().unwrap();
+        let mut granted = m.lock().unwrap_or_else(|e| e.into_inner());
         while !*granted {
-            granted = cv.wait(granted).unwrap();
+            granted = cv.wait(granted).unwrap_or_else(|e| e.into_inner());
         }
         FairGuiGuard { lock: self }
     }
 
     fn unlock(&self) {
         let next = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(w) = st.waiters.pop_front() {
                 Some(w)
             } else {
@@ -58,7 +58,7 @@ impl FairGuiLock {
         };
         if let Some(w) = next {
             let (m, cv) = &*w;
-            let mut granted = m.lock().unwrap();
+            let mut granted = m.lock().unwrap_or_else(|e| e.into_inner());
             *granted = true;
             cv.notify_one();
         }

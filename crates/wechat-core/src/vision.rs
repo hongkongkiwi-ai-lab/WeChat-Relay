@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use regex::Regex;
 use wechat_protocol::{ChatMessage, ChatSession, MessageSender, Rect, WeChatInstance};
@@ -49,12 +50,17 @@ pub fn find_wechat_instances(filter_pid: Option<i32>) -> Vec<WeChatInstance> {
 
     // Pick the best main window per PID
     let mut best_per_pid: HashMap<i32, NativeWindow> = HashMap::new();
-    for w in windows {
+    for mut w in windows {
         if w.layer != 0 {
             continue;
         }
         if w.bounds.width < 480.0 || w.bounds.height < 360.0 {
             continue;
+        }
+        if w.title.is_empty() {
+            if let Some(ax_title) = ffi::ax_get_window_title(w.pid, w.window_id) {
+                w.title = ax_title;
+            }
         }
         if is_excluded_window_title(&w.title) {
             continue;
@@ -87,8 +93,7 @@ pub fn find_wechat_instances(filter_pid: Option<i32>) -> Vec<WeChatInstance> {
         .into_values()
         .map(|w| {
             let title = if w.title.is_empty() {
-                ffi::ax_get_window_title(w.pid, w.window_id)
-                    .unwrap_or_else(|| "WeChat".to_string())
+                "WeChat".to_string()
             } else {
                 w.title
             };
@@ -203,6 +208,54 @@ impl WindowSnapshot {
         };
         let scale_y = if window.bounds.height > 0.0 {
             (img_height as f64) / window.bounds.height
+        } else {
+            1.0
+        };
+
+        Ok(Self {
+            window,
+            rgba,
+            img_width,
+            img_height,
+            scale_x,
+            scale_y,
+        })
+    }
+
+    /// Capture the screen region matching `window.bounds`, including floating popup/context menus
+    /// (`NSMenu` / `QMenu` windows at layer > 0) that are excluded from single-window capture.
+    pub fn capture_with_popups(window: NativeWindow, retina: bool) -> Result<Self> {
+        if !ffi::is_screen_recording_granted() {
+            return Err(WeChatError::new(
+                "screen_recording_denied",
+                "macOS Screen Recording permission is not granted.",
+            )
+            .with_hint(
+                "Grant Screen & System Audio Recording permission in System Settings -> Privacy & Security.",
+            ));
+        }
+
+        let b = window.bounds;
+        let (rgba, img_width, img_height) =
+            ffi::capture_region_rgba(b.x, b.y, b.width, b.height, retina)
+                .or_else(|| ffi::capture_window_rgba(window.window_id, retina))
+                .ok_or_else(|| {
+                    WeChatError::new(
+                        "capture_failed",
+                        format!("Failed to capture WeChat window {} with popups", window.window_id),
+                    )
+                    .with_hint(
+                        "Ensure WeChat is visible on screen and Screen Recording is enabled.",
+                    )
+                })?;
+
+        let scale_x = if b.width > 0.0 {
+            (img_width as f64) / b.width
+        } else {
+            1.0
+        };
+        let scale_y = if b.height > 0.0 {
+            (img_height as f64) / b.height
         } else {
             1.0
         };
@@ -454,16 +507,27 @@ fn is_green_self_bubble(p: [u8; 4], dark_mode: bool) -> bool {
     }
 }
 
+fn time_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(\d{1,2}:\d{2}|Yesterday|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}/\d{1,2}|\d{2,4}/\d{1,2}/\d{1,2}|\d{1,2}月\d{1,2}日)",
+        )
+        .expect("valid time regex")
+    })
+}
+
+fn voice_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"^(\d{1,2})\s*["”″']$"#).expect("valid voice regex"))
+}
+
 fn looks_like_time_str(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() || t.len() > 24 {
         return false;
     }
-    let re = Regex::new(
-        r"^(\d{1,2}:\d{2}|Yesterday|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}/\d{1,2}|\d{2,4}/\d{1,2}/\d{1,2}|\d{1,2}月\d{1,2}日)",
-    )
-    .unwrap();
-    re.is_match(t)
+    time_regex().is_match(t)
 }
 
 /// Detect the currently active chat title from the chat header bar.
@@ -482,7 +546,7 @@ pub fn detect_active_chat_title(
         return None;
     }
     // Sort left-to-right, pick the main title on the left half of the header
-    boxes.sort_by(|a, b| a.rect.x.partial_cmp(&b.rect.x).unwrap());
+    boxes.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
     let header_mid = layout.chat_header_rect.x + layout.chat_header_rect.width * 0.72;
     let parts: Vec<String> = boxes
         .into_iter()
@@ -517,19 +581,20 @@ pub fn parse_sidebar_chats(
     }
 
     // Sort top-to-bottom
-    boxes.sort_by(|a, b| a.rect.y.partial_cmp(&b.rect.y).unwrap());
+    boxes.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
 
     // WeChat sidebar rows are ~64pt tall. Cluster boxes into rows.
     let row_height = 64.0;
-    let text_min_x = layout.chat_list_rect.x + 52.0; // skip avatar area
+    let text_min_x = layout.chat_list_rect.x + 58.0; // skip avatar + badge area
     let time_min_x = layout.chat_list_rect.right() - 78.0;
 
     let mut rows: Vec<(f64, Vec<OcrTextBox>)> = Vec::new();
     for b in boxes {
-        // Ignore pure badge numbers on the avatar column (x < text_min_x) for row creation
         let cy = b.rect.y + b.rect.height / 2.0;
         if let Some(last) = rows.last_mut() {
-            if (cy - last.0).abs() < 42.0 {
+            if (cy - last.0).abs() < 36.0 {
+                let n = last.1.len() as f64;
+                last.0 = (last.0 * n + cy) / (n + 1.0);
                 last.1.push(b);
                 continue;
             }
@@ -537,14 +602,17 @@ pub fn parse_sidebar_chats(
         rows.push((cy, vec![b]));
     }
 
+    // Detect active chat title once so `is_active` is accurate even if the list fills the sidebar
+    let active_title_norm = detect_active_chat_title(snap, layout)
+        .map(|t| t.trim().to_lowercase());
+
     let mut sessions = Vec::new();
     for (row_cy, mut row_boxes) in rows {
         row_boxes.sort_by(|a, b| {
             a.rect
                 .y
-                .partial_cmp(&b.rect.y)
-                .unwrap()
-                .then_with(|| a.rect.x.partial_cmp(&b.rect.x).unwrap())
+                .total_cmp(&b.rect.y)
+                .then_with(|| a.rect.x.total_cmp(&b.rect.x))
         });
 
         let mut unread_count: Option<u32> = None;
@@ -584,7 +652,7 @@ pub fn parse_sidebar_chats(
         if name_parts.is_empty() {
             continue;
         }
-        name_parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        name_parts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let name = name_parts
             .into_iter()
             .map(|(_, s)| s)
@@ -617,13 +685,10 @@ pub fn parse_sidebar_chats(
             || preview_ref.contains("[@All]");
         let has_draft = preview_ref.contains("[Draft]") || preview_ref.contains("[草稿]");
 
-        // Check if this row is selected/active by comparing background to the chat list edge
-        let bg_sample = snap.pixel_at_logical(layout.chat_list_rect.x + 4.0, row_cy);
-        let default_bg = snap.pixel_at_logical(
-            layout.chat_list_rect.x + 4.0,
-            layout.chat_list_rect.bottom() - 6.0,
-        );
-        let is_active = color_dist(bg_sample, default_bg) > 12.0;
+        let is_active = active_title_norm
+            .as_deref()
+            .map(|at| crate::input::titles_match(at, &name))
+            .unwrap_or(false);
 
         sessions.push(ChatSession {
             name,
@@ -665,14 +730,14 @@ pub fn parse_chat_messages(
     boxes.sort_by(|a, b| {
         a.rect
             .y
-            .partial_cmp(&b.rect.y)
-            .unwrap()
-            .then_with(|| a.rect.x.partial_cmp(&b.rect.x).unwrap())
+            .total_cmp(&b.rect.y)
+            .then_with(|| a.rect.x.total_cmp(&b.rect.x))
     });
 
-    let voice_re = Regex::new(r#"^(\d{1,2})\s*["”″']$"#).unwrap();
+    let voice_re = voice_regex();
     let mut messages: Vec<ChatMessage> = Vec::new();
     let mut current_time: Option<String> = None;
+    let mut prev_bottom_y: Option<f64> = None;
 
     // Group vertically close lines from the same side into a single bubble
     for b in boxes {
@@ -700,6 +765,7 @@ pub fn parse_chat_messages(
                 quoted_text: None,
                 forwarded_messages: None,
             });
+            prev_bottom_y = Some(b.rect.bottom());
             continue;
         }
 
@@ -725,23 +791,27 @@ pub fn parse_chat_messages(
             }
         }
 
-        // Merge consecutive lines belonging to the same bubble
-        let merge = if let Some(prev) = messages.last() {
-            prev.sender == sender
-                && prev.sender != MessageSender::System
-                && prev.is_voice.is_none()
-                && is_voice.is_none()
-                && prev.time == current_time
-        } else {
-            false
-        };
+        let vertical_gap = prev_bottom_y
+            .map(|py| b.rect.y - py)
+            .unwrap_or(f64::INFINITY);
 
-        // Only merge if vertically close (approximate by checking if we didn't have a huge gap)
-        // We track simple line merging conservatively:
+        // Merge consecutive lines belonging to the same bubble only when vertically contiguous
+        let merge = vertical_gap < 18.0
+            && if let Some(prev) = messages.last() {
+                prev.sender == sender
+                    && prev.sender != MessageSender::System
+                    && prev.is_voice.is_none()
+                    && is_voice.is_none()
+                    && prev.time == current_time
+            } else {
+                false
+            };
+
         if merge && txt.len() < 120 && messages.last().map(|m| m.text.len()).unwrap_or(0) < 400 {
             if let Some(prev) = messages.last_mut() {
                 prev.text.push('\n');
                 prev.text.push_str(&txt);
+                prev_bottom_y = Some(b.rect.bottom());
                 continue;
             }
         }
@@ -766,6 +836,7 @@ pub fn parse_chat_messages(
             quoted_text: None,
             forwarded_messages: None,
         });
+        prev_bottom_y = Some(b.rect.bottom());
     }
 
     messages

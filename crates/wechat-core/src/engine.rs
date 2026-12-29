@@ -510,17 +510,22 @@ impl WeChatEngine {
         let mut seen: HashSet<String> = HashSet::new();
         let target_total = limit.saturating_add(offset).max(1);
 
-        let max_pages = (target_total / 6).clamp(1, 12);
+        let max_pages = target_total.div_ceil(6).clamp(1, 12);
         for page in 0..max_pages {
             let snap = WindowSnapshot::capture(win.clone(), false)?;
             let layout = MainWindowLayout::detect(&snap);
             let page_msgs = parse_chat_messages(&snap, &layout);
 
             let mut added = 0;
-            // Prepend older pages while deduplicating
+            // Prepend older pages while deduplicating across pages (preserving repeated
+            // identical messages within the same page via per-page occurrence index)
             let mut fresh = Vec::new();
+            let mut page_counts: HashMap<String, usize> = HashMap::new();
             for m in page_msgs {
-                let key = format!("{:?}|{}|{}", m.sender, m.time.as_deref().unwrap_or(""), m.text);
+                let base_key = format!("{:?}|{}|{}", m.sender, m.time.as_deref().unwrap_or(""), m.text);
+                let occ = page_counts.entry(base_key.clone()).or_insert(0);
+                *occ += 1;
+                let key = format!("{}#{}", base_key, *occ);
                 if seen.insert(key) {
                     fresh.push(m);
                     added += 1;
@@ -747,7 +752,7 @@ impl WeChatEngine {
                 let (bx, by) = target_rect.center();
                 right_click_local(&win, bx, by)?;
                 sleep_ms(220);
-                let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+                let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
                 if let Some(q_item) = find_ocr_target(
                     &menu_snap,
                     Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height()),
@@ -777,6 +782,14 @@ impl WeChatEngine {
         click_local(&win, cx, cy)?;
         sleep_ms(80);
 
+        // Send files first so any @mentions apply to the text message rather than getting flushed with files
+        if !file_paths.is_empty() {
+            paste_files(&win, file_paths)?;
+            sleep_ms(180);
+            press_key(&win, KEY_RETURN, 0)?;
+            sleep_ms(240);
+        }
+
         // Optional @mentions
         if mention_all {
             type_text(&win, "@All")?;
@@ -789,14 +802,6 @@ impl WeChatEngine {
             sleep_ms(180);
             press_key(&win, KEY_RETURN, 0)?;
             sleep_ms(60);
-        }
-
-        // Send files if any
-        if !file_paths.is_empty() {
-            paste_files(&win, file_paths)?;
-            sleep_ms(150);
-            press_key(&win, KEY_RETURN, 0)?;
-            sleep_ms(220);
         }
 
         // Send each text message
@@ -890,7 +895,7 @@ impl WeChatEngine {
         right_click_local(&win, bx, by)?;
         sleep_ms(220);
 
-        let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+        let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
         let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
         let fwd_item = find_ocr_target(&menu_snap, full, "Forward", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "转发", 1))
@@ -942,7 +947,7 @@ impl WeChatEngine {
             let mut boxes = snap.ocr_rect(layout.message_area_rect);
             let mid = layout.message_area_rect.x + layout.message_area_rect.width * 0.55;
             boxes.retain(|b| b.rect.x > mid);
-            boxes.sort_by(|a, b| b.rect.y.partial_cmp(&a.rect.y).unwrap());
+            boxes.sort_by(|a, b| b.rect.y.total_cmp(&a.rect.y));
             boxes.first().map(|b| b.rect)
         };
 
@@ -962,7 +967,7 @@ impl WeChatEngine {
         right_click_local(&win, bx, by)?;
         sleep_ms(220);
 
-        let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+        let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
         let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
         let item = find_ocr_target(&menu_snap, full, "Recall", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "撤回", 1))
@@ -1016,7 +1021,7 @@ impl WeChatEngine {
         right_click_local(&win, bx, by)?;
         sleep_ms(220);
 
-        let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+        let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
         let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
         let item = find_ocr_target(&menu_snap, full, "Delete", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "删除", 1))
@@ -1070,17 +1075,15 @@ impl WeChatEngine {
 
         // Try native WeChat right-click "Save As..." / "另存为..." when a specific target is matched
         let ts = chrono::Utc::now().timestamp_millis();
-        let file_path = format!(
-            "{}/wechat_media_{}.png",
-            out_dir.trim_end_matches('/'),
-            ts
-        );
+        let file_name = format!("wechat_media_{}.png", ts);
+        let out_dir_clean = out_dir.trim_end_matches('/');
+        let mut file_path = format!("{}/{}", out_dir_clean, file_name);
         let mut saved_native = false;
         if query.is_some() {
             let (tx, ty) = target_rect.center();
             let _ = right_click_local(&win, tx, ty);
             sleep_ms(220);
-            if let Ok(menu_snap) = WindowSnapshot::capture(win.clone(), false) {
+            if let Ok(menu_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
                 let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
                 if let Some(save_item) = find_ocr_target(&menu_snap, full, "Save As", 1)
                     .or_else(|| find_ocr_target(&menu_snap, full, "另存为", 1))
@@ -1088,17 +1091,35 @@ impl WeChatEngine {
                     let (sx, sy) = save_item.center();
                     let _ = click_local(&win, sx, sy);
                     sleep_ms(450);
+                    // Open "Go to Folder" (Cmd+Shift+G) with the existing target directory
                     let _ = press_key(&win, 0x05 /* G */, FLAG_COMMAND | 0x0002_0000);
                     sleep_ms(220);
-                    let _ = paste_text(&win, &file_path);
+                    let _ = paste_text(&win, out_dir_clean);
                     sleep_ms(160);
                     let _ = press_key(&win, KEY_RETURN, 0);
-                    sleep_ms(220);
+                    sleep_ms(280);
+                    // Confirm Save in NSSavePanel
+                    let before_entries: HashSet<String> = std::fs::read_dir(out_dir_clean)
+                        .ok()
+                        .map(|rd| {
+                            rd.filter_map(|e| e.ok())
+                                .map(|e| e.path().to_string_lossy().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let _ = press_key(&win, KEY_RETURN, 0);
-                    sleep_ms(450);
-                    if Path::new(&file_path).exists() {
-                        saved_native = true;
-                    } else {
+                    sleep_ms(500);
+                    if let Ok(rd) = std::fs::read_dir(out_dir_clean) {
+                        for entry in rd.filter_map(|e| e.ok()) {
+                            let p = entry.path().to_string_lossy().to_string();
+                            if !before_entries.contains(&p) && entry.path().is_file() {
+                                file_path = p;
+                                saved_native = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !saved_native {
                         let _ = press_key(&win, KEY_ESCAPE, 0);
                     }
                 } else {
@@ -1239,7 +1260,7 @@ impl WeChatEngine {
             _ => unreachable!(),
         };
 
-        let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+        let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
         let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
         let item = find_ocr_target(&menu_snap, full, labels.0, 1)
             .or_else(|| find_ocr_target(&menu_snap, full, labels.1, 1))
@@ -1514,6 +1535,21 @@ impl WeChatEngine {
             press_key(&win, KEY_RETURN, 0)?;
             sleep_ms(140);
         }
+        // Confirm group creation by clicking Done/完成 or pressing Return
+        if let Ok(dialog_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
+            let full = Rect::new(0.0, 0.0, dialog_snap.logical_width(), dialog_snap.logical_height());
+            if let Some(done_btn) = find_ocr_target(&dialog_snap, full, "Done", 1)
+                .or_else(|| find_ocr_target(&dialog_snap, full, "完成", 1))
+                .or_else(|| find_ocr_target(&dialog_snap, full, "OK", 1))
+            {
+                let _ = click_local(&win, done_btn.center().0, done_btn.center().1);
+            } else {
+                let _ = press_key(&win, KEY_RETURN, 0);
+            }
+        } else {
+            let _ = press_key(&win, KEY_RETURN, 0);
+        }
+        sleep_ms(240);
 
         Ok(ToolResponse::ok_value(json!({
             "dry_run": false,
@@ -1641,8 +1677,26 @@ impl WeChatEngine {
                         press_key(&win, KEY_A, FLAG_COMMAND)?;
                         press_key(&win, KEY_BACKSPACE, 0)?;
                         paste_text(&win, text)?;
-                        sleep_ms(160);
-                        applied = true;
+                        sleep_ms(180);
+                        // Click Done/Publish button so the notice is saved instead of discarded by Escape
+                        if let Ok(notice_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
+                            let full = Rect::new(
+                                0.0,
+                                0.0,
+                                notice_snap.logical_width(),
+                                notice_snap.logical_height(),
+                            );
+                            if let Some(btn) = find_ocr_target(&notice_snap, full, "Done", 1)
+                                .or_else(|| find_ocr_target(&notice_snap, full, "Publish", 1))
+                                .or_else(|| find_ocr_target(&notice_snap, full, "完成", 1))
+                                .or_else(|| find_ocr_target(&notice_snap, full, "发布", 1))
+                            {
+                                let _ = click_local(&win, btn.center().0, btn.center().1);
+                                sleep_ms(220);
+                                let _ = press_key(&win, KEY_RETURN, 0);
+                                applied = true;
+                            }
+                        }
                     }
                 }
             }
@@ -2157,9 +2211,16 @@ impl WeChatEngine {
                 let t = w.title.trim();
                 t.eq_ignore_ascii_case("Moments") || t == "朋友圈"
             })
-            .unwrap_or(win);
+            .ok_or_else(|| {
+                WeChatError::new(
+                    "moments_window_not_found",
+                    "Moments window did not open after clicking the Moments rail icon.",
+                )
+            })?;
 
-        click_local(&moments_win, 28.0, 26.0)?;
+        // Click the camera / compose button in Moments toolbar (top-right, not macOS red traffic-light close button)
+        let compose_x = (moments_win.bounds.width - 34.0).max(80.0);
+        click_local(&moments_win, compose_x, 26.0)?;
         sleep_ms(320);
         if let Some(txt) = content {
             paste_text(&moments_win, txt)?;
@@ -2219,7 +2280,7 @@ impl WeChatEngine {
         right_click_local(&win, bx, by)?;
         sleep_ms(220);
 
-        let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+        let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
         let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
         let item = find_ocr_target(&menu_snap, full, "Favorite", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "收藏", 1))
@@ -2409,7 +2470,7 @@ impl WeChatEngine {
         right_click_local(&win, bx, by)?;
         sleep_ms(220);
 
-        let menu_snap = WindowSnapshot::capture(win.clone(), false)?;
+        let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
         let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
         let item = find_ocr_target(&menu_snap, full, "Audio to Text", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "Convert to Text", 1))
@@ -2423,7 +2484,7 @@ impl WeChatEngine {
             })?;
 
         click_local(&win, item.center().0, item.center().1)?;
-        sleep_ms(900);
+        sleep_ms(1400);
 
         let after_snap = WindowSnapshot::capture(win.clone(), false)?;
         let after_layout = MainWindowLayout::detect(&after_snap);
