@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use regex::Regex;
 use wechat_protocol::{ChatMessage, ChatSession, MessageSender, Rect, WeChatInstance};
@@ -690,6 +692,15 @@ pub fn parse_sidebar_chats(
             .map(|at| crate::input::titles_match(at, &name))
             .unwrap_or(false);
 
+        // Crop and cache the real contact/group avatar from the sidebar row
+        let avatar_rect = Rect::new(
+            layout.chat_list_rect.x + 12.0,
+            (row_cy - 20.0).max(layout.chat_list_rect.y),
+            40.0,
+            40.0,
+        );
+        save_cropped_avatar(snap, avatar_rect, &name, unread);
+
         sessions.push(ChatSession {
             name,
             unread,
@@ -840,4 +851,115 @@ pub fn parse_chat_messages(
     }
 
     messages
+}
+
+/// Directory storing cropped contact/group avatar PNGs.
+pub fn avatar_cache_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("WeChatRelay")
+        .join("avatars")
+}
+
+/// Deterministic FNV-1a 64-bit filename for a chat/contact name.
+pub fn avatar_filename(name: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in name.trim().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}.png")
+}
+
+/// Full filesystem path for a cached contact/group avatar PNG.
+pub fn avatar_path(name: &str) -> PathBuf {
+    avatar_cache_dir().join(avatar_filename(name))
+}
+
+/// Check if an RGBA buffer has enough visual variance to be a real avatar (not a solid background).
+fn has_avatar_variance(rgba: &[u8]) -> bool {
+    if rgba.len() < 16 {
+        return false;
+    }
+    let first = [rgba[0], rgba[1], rgba[2]];
+    let mut varied = 0usize;
+    let total = rgba.len() / 4;
+    for chunk in rgba.chunks_exact(4).step_by(4) {
+        let diff = (chunk[0] as i32 - first[0] as i32).abs()
+            + (chunk[1] as i32 - first[1] as i32).abs()
+            + (chunk[2] as i32 - first[2] as i32).abs();
+        if diff > 24 {
+            varied += 1;
+        }
+    }
+    varied * 20 >= total.max(1)
+}
+
+fn save_cropped_avatar(snap: &WindowSnapshot, rect: Rect, name: &str, unread: bool) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = avatar_path(trimmed);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        // Keep an existing clean avatar instead of overwriting with one that has a red unread badge
+        if unread {
+            return;
+        }
+        if let Ok(modified) = meta.modified() {
+            if SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or(Duration::MAX)
+                < Duration::from_secs(60)
+            {
+                return;
+            }
+        }
+    }
+
+    let (rgba, w, h) = snap.crop_rgba_logical(rect);
+    if w < 16 || h < 16 || !has_avatar_variance(&rgba) {
+        return;
+    }
+    let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("png.tmp.{}", std::process::id()));
+    if img.save_with_format(&tmp, image::ImageFormat::Png).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_filename_is_deterministic_and_trimmed() {
+        assert_eq!(avatar_filename("Emily"), avatar_filename("  Emily \n"));
+        assert_ne!(avatar_filename("Emily"), avatar_filename("Alice"));
+        assert!(avatar_filename("Emily").ends_with(".png"));
+        assert_eq!(avatar_filename("Emily").len(), 20);
+    }
+
+    #[test]
+    fn avatar_variance_rejects_flat_background() {
+        let flat = vec![240u8; 40 * 40 * 4];
+        assert!(!has_avatar_variance(&flat));
+
+        let mut varied = vec![240u8; 40 * 40 * 4];
+        for px in varied.chunks_exact_mut(4).skip(40 * 10) {
+            px[0] = 20;
+            px[1] = 180;
+            px[2] = 90;
+        }
+        assert!(has_avatar_variance(&varied));
+    }
 }

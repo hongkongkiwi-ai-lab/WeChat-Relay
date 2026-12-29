@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import Network
 import UserNotifications
 
 // MARK: - Voice Recorder Helper (AVAudioRecorder -> .m4a)
@@ -59,10 +60,16 @@ final class VoiceRecorder: NSObject, ObservableObject {
 @MainActor
 final class WeChatRelayClient: ObservableObject {
     @Published var relayURL: String {
-        didSet { UserDefaults.standard.set(relayURL, forKey: "wechat_relay_url") }
+        didSet {
+            UserDefaults.standard.set(relayURL, forKey: "wechat_relay_url")
+            AvatarCache.shared.configure(relayURL: relayURL, token: token)
+        }
     }
     @Published var token: String {
-        didSet { UserDefaults.standard.set(token, forKey: "wechat_relay_token") }
+        didSet {
+            UserDefaults.standard.set(token, forKey: "wechat_relay_token")
+            AvatarCache.shared.configure(relayURL: relayURL, token: token)
+        }
     }
     @Published var isConnected = false
     @Published var statusMessage = "Connecting to WeChat Relay..."
@@ -90,13 +97,32 @@ final class WeChatRelayClient: ObservableObject {
     @Published var cachedMediaImages: [String: NSImage] = [:]
     @Published var cachedMediaURLs: [String: URL] = [:]
     @Published var loadingMediaIds: Set<String> = []
+    @Published var protocolVersion: Int = 1
+    @Published var lastEventSeq: UInt64 = 0
+    @Published var latencyMs: Int? = nil
+    @Published var networkStatus: String = "Online"
 
     private var wsTask: URLSessionWebSocketTask?
+    private var heartbeatTask: Task<Void, Never>?
     private var pendingCallbacks: [String: CheckedContinuation<[String: Any], Never>] = [:]
     private var messageOffset: Int = 0
-    private var reconnectDelaySeconds: UInt64 = 2
+    private var reconnectDelaySeconds: UInt64 = 1
     private var isManuallyDisconnected = false
-    private let session = URLSession(configuration: .default)
+    private var heartbeatIntervalSeconds: TimeInterval = 25
+    private var lastServerActivityAt: Date = Date()
+    private var lastPingSentAt: Date? = nil
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "com.hongkongkiwi.wechat-relay.netpath")
+    private var lastPathStatus: NWPath.Status? = nil
+    private var lastPathInterfaceSignature: String = ""
+    private var wakeObserver: NSObjectProtocol? = nil
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 35
+        cfg.timeoutIntervalForResource = 120
+        return URLSession(configuration: cfg)
+    }()
 
     private var hasAppBundle: Bool {
         Bundle.main.bundleIdentifier != nil
@@ -107,7 +133,42 @@ final class WeChatRelayClient: ObservableObject {
         let envToken = ProcessInfo.processInfo.environment["WECHAT_RELAY_TOKEN"]
         self.relayURL = envRelay ?? UserDefaults.standard.string(forKey: "wechat_relay_url") ?? "http://127.0.0.1:8765"
         self.token = envToken ?? UserDefaults.standard.string(forKey: "wechat_relay_token") ?? ""
+        AvatarCache.shared.configure(relayURL: self.relayURL, token: self.token)
         requestNotificationPermission()
+        startNetworkAndWakeObservers()
+    }
+
+    private func startNetworkAndWakeObservers() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let ifaceSig = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let prevStatus = self.lastPathStatus
+                let prevSig = self.lastPathInterfaceSignature
+                self.lastPathStatus = path.status
+                self.lastPathInterfaceSignature = ifaceSig
+                self.networkStatus = path.status == .satisfied ? "Online" : "Offline"
+                guard !self.isManuallyDisconnected else { return }
+                // Reconnect immediately when network recovers or switches (e.g. Wi-Fi -> Tailscale / Hotspot)
+                if path.status == .satisfied && (prevStatus != .satisfied || (!prevSig.isEmpty && prevSig != ifaceSig)) {
+                    self.reconnectDelaySeconds = 1
+                    self.connect(resetSeq: false)
+                }
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isManuallyDisconnected else { return }
+                self.reconnectDelaySeconds = 1
+                self.connect(resetSeq: false)
+            }
+        }
     }
 
     private func requestNotificationPermission() {
@@ -131,11 +192,31 @@ final class WeChatRelayClient: ObservableObject {
         UNUserNotificationCenter.current().add(req)
     }
 
+    private func normalizedBaseURLString() -> String {
+        var base = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        if !base.contains("://") {
+            let lower = base.lowercased()
+            let isLocal = lower.hasPrefix("localhost")
+                || lower.hasPrefix("127.")
+                || lower.hasPrefix("10.")
+                || lower.hasPrefix("192.168.")
+                || lower.hasPrefix("100.")
+                || lower.hasPrefix("172.")
+            base = (isLocal ? "http://" : "https://") + base
+        }
+        return base
+    }
+
     private func buildURL(path: String, queryItems: [URLQueryItem] = [], webSocket: Bool = false) -> URL? {
-        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let base = normalizedBaseURLString()
         guard var comps = URLComponents(string: base) else { return nil }
         if webSocket {
-            comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
+            comps.scheme = (comps.scheme?.lowercased() == "https" || comps.scheme?.lowercased() == "wss") ? "wss" : "ws"
+        } else if comps.scheme?.lowercased() == "wss" {
+            comps.scheme = "https"
+        } else if comps.scheme?.lowercased() == "ws" {
+            comps.scheme = "http"
         }
         comps.path = (comps.path.isEmpty ? "" : comps.path) + path
         if !queryItems.isEmpty {
@@ -144,11 +225,21 @@ final class WeChatRelayClient: ObservableObject {
         return comps.url
     }
 
+    private func applyAuthHeaders(to req: inout URLRequest) {
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(token, forHTTPHeaderField: "X-Relay-Token")
+        }
+    }
+
     // MARK: WebSocket Lifecycle
 
-    func connect() {
-        disconnect()
+    func connect(resetSeq: Bool = false) {
+        teardownSocket(markManual: false)
         isManuallyDisconnected = false
+        if resetSeq {
+            lastEventSeq = 0
+        }
         var queryItems: [URLQueryItem] = []
         if !token.isEmpty {
             queryItems.append(URLQueryItem(name: "token", value: token))
@@ -156,19 +247,39 @@ final class WeChatRelayClient: ObservableObject {
         if let pid = selectedPid {
             queryItems.append(URLQueryItem(name: "pid", value: String(pid)))
         }
+        if let activeChat, !activeChat.isEmpty {
+            queryItems.append(URLQueryItem(name: "active_chat", value: activeChat))
+        }
+        if lastEventSeq > 0 {
+            queryItems.append(URLQueryItem(name: "last_seq", value: String(lastEventSeq)))
+        }
         guard let url = buildURL(path: "/ws", queryItems: queryItems, webSocket: true) else {
             statusMessage = "Invalid Relay URL"
             return
         }
-        statusMessage = "Connecting to \(relayURL)..."
-        let task = session.webSocketTask(with: url)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        applyAuthHeaders(to: &req)
+
+        statusMessage = "Connecting to \(normalizedBaseURLString())..."
+        let task = session.webSocketTask(with: req)
         wsTask = task
+        lastServerActivityAt = Date()
         task.resume()
         receiveLoop(task: task)
+        startHeartbeatLoop(task: task)
     }
 
     func disconnect() {
-        isManuallyDisconnected = true
+        teardownSocket(markManual: true)
+    }
+
+    private func teardownSocket(markManual: Bool) {
+        if markManual {
+            isManuallyDisconnected = true
+        }
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         let old = wsTask
         wsTask = nil
         old?.cancel(with: .normalClosure, reason: nil)
@@ -179,7 +290,47 @@ final class WeChatRelayClient: ObservableObject {
         pendingCallbacks.removeAll()
     }
 
-    func sendSubscribe(pid: Int32?) {
+    private func startHeartbeatLoop(task: URLSessionWebSocketTask) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.wsTask === task else { return }
+                let interval = max(10, min(self.heartbeatIntervalSeconds, 45))
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled, self.wsTask === task else { return }
+
+                // Watchdog: if no pong/event arrived for > 2.5x heartbeat interval, assume zombie tunnel socket
+                let staleThreshold = max(35, interval * 2.5)
+                if Date().timeIntervalSince(self.lastServerActivityAt) > staleThreshold {
+                    self.statusMessage = "Connection stalled — reconnecting..."
+                    task.cancel(with: .goingAway, reason: nil)
+                    self.handleSocketDisconnect(task: task, reason: "Heartbeat timeout")
+                    return
+                }
+
+                // Send both WebSocket protocol Ping and JSON application Ping (for Cloudflare Tunnel / NAT keepalive + RTT)
+                self.lastPingSentAt = Date()
+                task.sendPing { [weak self] err in
+                    if let err {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.wsTask === task else { return }
+                            self.handleSocketDisconnect(task: task, reason: err.localizedDescription)
+                        }
+                    } else {
+                        Task { @MainActor [weak self] in
+                            self?.lastServerActivityAt = Date()
+                        }
+                    }
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: ["kind": "ping"]),
+                   let text = String(data: data, encoding: .utf8) {
+                    task.send(.string(text)) { _ in }
+                }
+            }
+        }
+    }
+
+    func sendSubscribe(pid: Int32?, activeChat chat: String? = nil) {
         guard let ws = wsTask, isConnected else { return }
         var payload: [String: Any] = ["kind": "subscribe"]
         if let pid {
@@ -187,9 +338,87 @@ final class WeChatRelayClient: ObservableObject {
         } else {
             payload["pid"] = NSNull()
         }
+        let effectiveChat = chat ?? activeChat
+        if let effectiveChat, !effectiveChat.isEmpty {
+            payload["active_chat"] = effectiveChat
+        }
+        if lastEventSeq > 0 {
+            payload["last_seq"] = lastEventSeq
+        }
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let text = String(data: data, encoding: .utf8) {
             ws.send(.string(text)) { _ in }
+        }
+    }
+
+    /// Explicitly request missed events since `lastEventSeq` (or a full SyncSnapshot).
+    func syncNow(forceRefresh: Bool = false) async {
+        if let ws = wsTask, isConnected {
+            var payload: [String: Any] = [
+                "kind": "sync",
+                "force_refresh": forceRefresh,
+            ]
+            if let pid = selectedPid { payload["pid"] = pid }
+            if let activeChat, !activeChat.isEmpty { payload["active_chat"] = activeChat }
+            if lastEventSeq > 0 && !forceRefresh { payload["since_seq"] = lastEventSeq }
+            if let data = try? JSONSerialization.data(withJSONObject: payload),
+               let text = String(data: data, encoding: .utf8) {
+                ws.send(.string(text)) { _ in }
+                return
+            }
+        }
+        // HTTP fallback: GET /api/v1/sync
+        var items: [URLQueryItem] = []
+        if let pid = selectedPid { items.append(URLQueryItem(name: "pid", value: String(pid))) }
+        if let activeChat, !activeChat.isEmpty { items.append(URLQueryItem(name: "active_chat", value: activeChat)) }
+        if lastEventSeq > 0 && !forceRefresh { items.append(URLQueryItem(name: "since_seq", value: String(lastEventSeq))) }
+        if forceRefresh { items.append(URLQueryItem(name: "force_refresh", value: "true")) }
+        guard let url = buildURL(path: "/api/v1/sync", queryItems: items) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        if let mode = obj["mode"] as? String {
+            if mode == "replay", let events = obj["events"] as? [[String: Any]] {
+                for ev in events {
+                    handleRelayEvent(ev)
+                }
+            } else if mode == "snapshot", let snap = obj["snapshot"] as? [String: Any] {
+                handleRelayEvent(snap)
+            }
+        }
+    }
+
+    /// Diagnostic probe against `/health` for LAN / Tailscale / Cloudflare Tunnel verification.
+    func testConnection() async -> (ok: Bool, detail: String) {
+        guard let url = buildURL(path: "/health") else {
+            return (false, "Invalid Relay URL")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        applyAuthHeaders(to: &req)
+        let started = Date()
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let rtt = Int(Date().timeIntervalSince(started) * 1000)
+            guard let http = resp as? HTTPURLResponse else {
+                return (false, "Non-HTTP response")
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return (false, "HTTP \(http.statusCode) (\(rtt) ms)")
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let host = obj["host"] as? String ?? "host"
+                let proto = obj["protocol_version"] as? Int ?? 1
+                let auth = (obj["auth_required"] as? Bool == true) ? "Auth ON" : "No Auth"
+                let seq = (obj["latest_seq"] as? NSNumber)?.uint64Value ?? 0
+                return (true, "OK · \(host) · v\(proto) · \(rtt) ms · \(auth) · seq #\(seq)")
+            }
+            return (true, "OK (\(rtt) ms)")
+        } catch {
+            return (false, error.localizedDescription)
         }
     }
 
@@ -221,6 +450,27 @@ final class WeChatRelayClient: ObservableObject {
         }
     }
 
+    private func handleSocketDisconnect(task: URLSessionWebSocketTask, reason: String) {
+        guard self.wsTask === task, !self.isManuallyDisconnected else { return }
+        self.heartbeatTask?.cancel()
+        self.heartbeatTask = nil
+        self.isConnected = false
+        let baseDelay = self.reconnectDelaySeconds
+        // Add small jitter (0-500ms) to avoid thundering herd across multiple clients
+        let jitterNs = UInt64.random(in: 0...500_000_000)
+        self.statusMessage = "Disconnected (\(reason)) — reconnecting in \(baseDelay)s..."
+        for (_, cont) in self.pendingCallbacks {
+            cont.resume(returning: ["ok": false, "error": "WebSocket disconnected"])
+        }
+        self.pendingCallbacks.removeAll()
+        self.reconnectDelaySeconds = min(self.reconnectDelaySeconds * 2, 20)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: baseDelay * 1_000_000_000 + jitterNs)
+            guard let self, self.wsTask === task, !self.isManuallyDisconnected else { return }
+            self.connect(resetSeq: false)
+        }
+    }
+
     private func receiveLoop(task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
             Task { @MainActor in
@@ -229,23 +479,13 @@ final class WeChatRelayClient: ObservableObject {
                 guard self.wsTask === task else { return }
                 switch result {
                 case .success(let message):
+                    self.lastServerActivityAt = Date()
                     if case .string(let text) = message {
                         self.handleServerMessage(text)
                     }
                     self.receiveLoop(task: task)
                 case .failure(let err):
-                    guard !self.isManuallyDisconnected else { return }
-                    self.isConnected = false
-                    let delay = self.reconnectDelaySeconds
-                    self.statusMessage = "Disconnected (\(err.localizedDescription)) — reconnecting in \(delay)s..."
-                    for (_, cont) in self.pendingCallbacks {
-                        cont.resume(returning: ["ok": false, "error": "WebSocket disconnected"])
-                    }
-                    self.pendingCallbacks.removeAll()
-                    self.reconnectDelaySeconds = min(self.reconnectDelaySeconds * 2, 30)
-                    try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-                    guard self.wsTask === task, !self.isManuallyDisconnected else { return }
-                    self.connect()
+                    self.handleSocketDisconnect(task: task, reason: err.localizedDescription)
                 }
             }
         }
@@ -256,12 +496,25 @@ final class WeChatRelayClient: ObservableObject {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let kind = json["kind"] as? String else { return }
 
+        lastServerActivityAt = Date()
+        if let seqNum = (json["seq"] as? NSNumber)?.uint64Value, seqNum > lastEventSeq {
+            lastEventSeq = seqNum
+        }
+
         switch kind {
         case "result":
             if let reqId = json["request_id"] as? String,
                let resp = json["response"] as? [String: Any],
                let cont = pendingCallbacks.removeValue(forKey: reqId) {
                 cont.resume(returning: resp)
+            }
+        case "pong":
+            if let sent = lastPingSentAt {
+                latencyMs = max(1, Int(Date().timeIntervalSince(sent) * 1000))
+                lastPingSentAt = nil
+            }
+            if let latest = (json["latest_seq"] as? NSNumber)?.uint64Value, latest > lastEventSeq {
+                Task { await syncNow(forceRefresh: false) }
             }
         case "event":
             handleRelayEvent(json)
@@ -275,12 +528,25 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     private func handleRelayEvent(_ ev: [String: Any]) {
+        if let seqNum = (ev["seq"] as? NSNumber)?.uint64Value, seqNum > lastEventSeq {
+            lastEventSeq = seqNum
+        }
         guard let type = ev["type"] as? String else { return }
         switch type {
         case "connected":
             isConnected = true
-            reconnectDelaySeconds = 2
+            reconnectDelaySeconds = 1
             hostName = ev["host_name"] as? String ?? "macOS Host"
+            protocolVersion = ev["protocol_version"] as? Int ?? 1
+            if let hbMs = (ev["heartbeat_interval_ms"] as? NSNumber)?.doubleValue, hbMs >= 5000 {
+                heartbeatIntervalSeconds = hbMs / 1000.0
+            }
+            let serverLatestSeq = (ev["latest_seq"] as? NSNumber)?.uint64Value ?? 0
+            if serverLatestSeq < lastEventSeq {
+                // Relay restarted — reset cursor so we accept a fresh snapshot
+                lastEventSeq = serverLatestSeq
+            }
+            let hadPriorSeq = lastEventSeq > 0
             if let instRaw = ev["instances"],
                let d = try? JSONSerialization.data(withJSONObject: instRaw),
                let parsed = try? JSONDecoder().decode([WeChatInstance].self, from: d) {
@@ -290,14 +556,66 @@ final class WeChatRelayClient: ObservableObject {
                 } else if selectedPid == nil {
                     selectedPid = parsed.first?.pid
                 }
-                sendSubscribe(pid: selectedPid)
+                sendSubscribe(pid: selectedPid, activeChat: activeChat)
             }
             statusMessage = "Connected to \(hostName) (\(instances.count) WeChat instance\(instances.count == 1 ? "" : "s"))"
             Task {
-                await loadCachedChats()
-                await refreshChats()
+                if !hadPriorSeq {
+                    await loadCachedChats()
+                    await refreshChats()
+                }
                 await loadCacheStats()
             }
+
+        case "heartbeat":
+            if let latest = (ev["latest_seq"] as? NSNumber)?.uint64Value, latest > lastEventSeq {
+                Task { await syncNow(forceRefresh: false) }
+            }
+
+        case "subscribed":
+            if let latest = (ev["latest_seq"] as? NSNumber)?.uint64Value, latest > lastEventSeq {
+                lastEventSeq = latest
+            }
+
+        case "sync_snapshot":
+            let evPid = (ev["pid"] as? Int).map { Int32($0) }
+            if let latest = (ev["latest_seq"] as? NSNumber)?.uint64Value, latest > lastEventSeq {
+                lastEventSeq = latest
+            }
+            if let instRaw = ev["instances"],
+               let d = try? JSONSerialization.data(withJSONObject: instRaw),
+               let parsed = try? JSONDecoder().decode([WeChatInstance].self, from: d),
+               !parsed.isEmpty {
+                instances = parsed
+                if let current = selectedPid, !parsed.contains(where: { $0.pid == current }) {
+                    selectedPid = parsed.first?.pid
+                } else if selectedPid == nil {
+                    selectedPid = parsed.first?.pid
+                }
+            }
+            if let targetPid = selectedPid, let evPid, evPid != targetPid {
+                return
+            }
+            if let chatsRaw = ev["chats"],
+               let d = try? JSONSerialization.data(withJSONObject: chatsRaw),
+               let parsed = try? JSONDecoder().decode([ChatSession].self, from: d),
+               !parsed.isEmpty {
+                chats = parsed
+            }
+            if let evTotal = (ev["total_unread"] as? UInt32) ?? (ev["total_unread"] as? Int).map({ UInt32(max(0, $0)) }) {
+                if let evPid { instanceUnreadCounts[evPid] = evTotal }
+                totalUnread = evTotal
+                updateDockBadge(evTotal)
+            }
+            if let snapChat = ev["active_chat"] as? String,
+               snapChat == activeChat,
+               let msgsRaw = ev["messages"],
+               let d = try? JSONSerialization.data(withJSONObject: msgsRaw),
+               let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d),
+               !parsed.isEmpty {
+                messages = parsed
+            }
+            statusMessage = "Connected to \(hostName) (\(instances.count) WeChat instance\(instances.count == 1 ? "" : "s"))"
 
         case "status_changed":
             if let instRaw = ev["instances"],
@@ -386,6 +704,7 @@ final class WeChatRelayClient: ObservableObject {
         if mergedArgs["pid"] == nil, let pid = selectedPid {
             mergedArgs["pid"] = pid
         }
+        let idempotencyKey = UUID().uuidString
 
         // Prefer WebSocket when connected, fall back to HTTP POST /api/v1/invoke
         if let ws = wsTask, isConnected {
@@ -393,54 +712,84 @@ final class WeChatRelayClient: ObservableObject {
             let payload: [String: Any] = [
                 "kind": "invoke",
                 "request_id": reqId,
+                "idempotency_key": idempotencyKey,
                 "command": ["tool": tool, "args": mergedArgs]
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload),
                let text = String(data: data, encoding: .utf8) {
-                return await withCheckedContinuation { cont in
+                let wsRes: [String: Any] = await withCheckedContinuation { cont in
                     pendingCallbacks[reqId] = cont
                     // 30-second timeout so callers never hang forever
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 30_000_000_000)
                         if let c = self?.pendingCallbacks.removeValue(forKey: reqId) {
-                            c.resume(returning: ["ok": false, "error": "RPC request '\(tool)' timed out"])
+                            c.resume(returning: ["ok": false, "error": "RPC request '\(tool)' timed out", "_ws_retryable": true])
                         }
                     }
                     ws.send(.string(text)) { [weak self] err in
                         if let err {
                             Task { @MainActor in
                                 if let c = self?.pendingCallbacks.removeValue(forKey: reqId) {
-                                    c.resume(returning: ["ok": false, "error": err.localizedDescription])
+                                    c.resume(returning: ["ok": false, "error": err.localizedDescription, "_ws_retryable": true])
                                 }
                             }
                         }
                     }
                 }
+                if (wsRes["_ws_retryable"] as? Bool) != true && (wsRes["error"] as? String) != "WebSocket disconnected" {
+                    return wsRes
+                }
             }
         }
 
-        // HTTP fallback
-        let base = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(base)/api/v1/invoke") else {
+        // HTTP fallback with idempotency_key + retry on transient tunnel/network errors (502/503/504/520..526)
+        guard let url = buildURL(path: "/api/v1/invoke") else {
             return ["ok": false, "error": "Invalid Relay URL"]
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = [
+            "request_id": idempotencyKey,
+            "idempotency_key": idempotencyKey,
+            "tool": tool,
+            "args": mergedArgs
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+            return ["ok": false, "error": "Failed to encode RPC request"]
         }
-        let body: [String: Any] = ["tool": tool, "args": mergedArgs]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        do {
-            let (data, _) = try await session.data(for: req)
-            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                return obj
+
+        var lastErr = "Empty response"
+        for attempt in 0..<3 {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 35
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+            applyAuthHeaders(to: &req)
+            req.httpBody = bodyData
+            do {
+                let (data, resp) = try await session.data(for: req)
+                if let http = resp as? HTTPURLResponse {
+                    let retryable = http.statusCode == 429
+                        || (502...504).contains(http.statusCode)
+                        || (520...526).contains(http.statusCode)
+                    if retryable && attempt < 2 {
+                        lastErr = "HTTP \(http.statusCode)"
+                        try? await Task.sleep(nanoseconds: UInt64(400_000_000 * (1 << attempt)))
+                        continue
+                    }
+                }
+                if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    return obj
+                }
+                lastErr = "Invalid JSON response"
+            } catch {
+                lastErr = error.localizedDescription
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(400_000_000 * (1 << attempt)))
+                    continue
+                }
             }
-        } catch {
-            return ["ok": false, "error": error.localizedDescription]
         }
-        return ["ok": false, "error": "Empty response"]
+        return ["ok": false, "error": lastErr]
     }
 
     // MARK: Media Upload / Download
@@ -615,6 +964,7 @@ final class WeChatRelayClient: ObservableObject {
         activeChat = name
         quotedMessage = nil
         messageOffset = 0
+        sendSubscribe(pid: selectedPid, activeChat: name)
         // Instant SQLite cache hydration first, then live WeChat sync
         await loadCachedMessages(chatName: name)
         await loadMessages(chatName: name, appendOlder: false)

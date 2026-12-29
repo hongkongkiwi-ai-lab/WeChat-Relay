@@ -1,11 +1,13 @@
 mod cache;
+mod sync;
 
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -27,11 +29,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use wechat_core::WeChatEngine;
 use wechat_protocol::{
-    ChatMessage, ChatSession, InvokeRequest, RelayEvent, ToolResponse, UnreadDelta, WeChatCommand,
-    WsClientMessage, WsServerMessage,
+    ChatMessage, ChatSession, InvokeRequest, RelayEvent, SequencedEvent, ToolResponse, UnreadDelta,
+    WeChatCommand, WsClientMessage, WsServerMessage, RELAY_PROTOCOL_VERSION,
 };
 
 use crate::cache::RelayCache;
+use crate::sync::{detect_network_ips, EventLog, IdempotencyCache, ReplayOutcome};
 
 const DESKTOP_UI_HTML: &str = include_str!("../web/index.html");
 const UPLOAD_DIR: &str = "/tmp/wechat-relay-uploads";
@@ -63,14 +66,28 @@ struct Args {
     /// TTL in hours for temporary uploaded/exported media files (0 disables cleanup)
     #[arg(long, default_value_t = 24, env = "WECHAT_RELAY_MEDIA_TTL_HOURS")]
     media_ttl_hours: u64,
+
+    /// WebSocket & SSE keep-alive heartbeat interval in seconds (keeps Cloudflare Tunnel / NAT alive)
+    #[arg(long, default_value_t = 25, env = "WECHAT_RELAY_HEARTBEAT_SECS")]
+    heartbeat_secs: u64,
+
+    /// Optional public tunnel/reverse-proxy URL (e.g. https://wechat.example.com) advertised in /health
+    #[arg(long, env = "WECHAT_RELAY_PUBLIC_URL")]
+    public_url: Option<String>,
 }
 
 struct AppState {
     engine: Arc<WeChatEngine>,
     cache: RelayCache,
-    events_tx: broadcast::Sender<RelayEvent>,
+    event_log: EventLog,
+    idempotency: IdempotencyCache,
+    events_tx: broadcast::Sender<SequencedEvent>,
     token: Option<String>,
     host_name: String,
+    started_at: Instant,
+    heartbeat_secs: u64,
+    public_url: Option<String>,
+    last_http_activity: AtomicU64,
     mcp_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
@@ -80,8 +97,31 @@ struct TokenQuery {
 }
 
 #[derive(Deserialize)]
+struct AvatarQuery {
+    name: String,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PidTokenQuery {
     pid: Option<i32>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WsConnectQuery {
+    pid: Option<i32>,
+    active_chat: Option<String>,
+    last_seq: Option<u64>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SyncQuery {
+    pid: Option<i32>,
+    active_chat: Option<String>,
+    since_seq: Option<u64>,
+    force_refresh: Option<bool>,
     token: Option<String>,
 }
 
@@ -142,6 +182,11 @@ fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Optio
             return true;
         }
     }
+    if let Some(hdr_tok) = headers.get("x-relay-token").and_then(|v| v.to_str().ok()) {
+        if constant_time_eq(hdr_tok.trim().as_bytes(), secret.as_bytes()) {
+            return true;
+        }
+    }
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
         let mut parts = auth.splitn(2, ' ');
         if let (Some(scheme), Some(bearer)) = (parts.next(), parts.next()) {
@@ -155,6 +200,111 @@ fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Optio
     false
 }
 
+fn publish_event(state: &AppState, event: RelayEvent) -> SequencedEvent {
+    let sequenced = state.event_log.record(event);
+    let _ = state.events_tx.send(sequenced.clone());
+    sequenced
+}
+
+fn touch_http_activity(state: &AppState) {
+    let secs = state.started_at.elapsed().as_secs().max(1);
+    state.last_http_activity.store(secs, Ordering::Relaxed);
+}
+
+fn has_recent_http_activity(state: &AppState, window_secs: u64) -> bool {
+    let last = state.last_http_activity.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    state.started_at.elapsed().as_secs().saturating_sub(last) <= window_secs
+}
+
+async fn build_sync_snapshot(
+    state: &Arc<AppState>,
+    pid: Option<i32>,
+    active_chat: Option<String>,
+    force_refresh: bool,
+    replayed_from_gap: bool,
+) -> RelayEvent {
+    let instances = tokio::task::spawn_blocking(|| {
+        wechat_core::vision::find_wechat_instances_enriched(None)
+    })
+    .await
+    .unwrap_or_default();
+
+    let resolved_pid = pid.or_else(|| instances.first().map(|i| i.pid));
+
+    if force_refresh {
+        if let Some(target_pid) = resolved_pid {
+            let eng = state.engine.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                eng.execute(WeChatCommand::ListRecentChats {
+                    limit: 40,
+                    unread_only: false,
+                    pid: Some(target_pid),
+                })
+            })
+            .await;
+            if let Ok(resp) = res {
+                cache_response(&state.cache, "list_recent_chats", Some(target_pid), &resp);
+            }
+            if let Some(ref chat_name) = active_chat {
+                let eng2 = state.engine.clone();
+                let chat_clone = chat_name.clone();
+                let mres = tokio::task::spawn_blocking(move || {
+                    eng2.execute(WeChatCommand::FetchMessagesByChat {
+                        chat_name: chat_clone,
+                        limit: 30,
+                        offset: 0,
+                        expand_forwarded: false,
+                        transcribe_voice: false,
+                        pid: Some(target_pid),
+                    })
+                })
+                .await;
+                if let Ok(mresp) = mres {
+                    cache_response(&state.cache, "fetch_messages_by_chat", Some(target_pid), &mresp);
+                }
+            }
+        }
+    }
+
+    let chats = state.cache.get_chats(resolved_pid).unwrap_or_default();
+    let total_unread: u32 = chats
+        .iter()
+        .filter(|c| c.unread)
+        .map(|c| c.unread_count.unwrap_or(1))
+        .sum();
+
+    let resolved_chat = active_chat.or_else(|| {
+        instances
+            .iter()
+            .find(|i| Some(i.pid) == resolved_pid)
+            .and_then(|i| i.active_chat.clone())
+    });
+
+    let messages = if let Some(ref chat_name) = resolved_chat {
+        state
+            .cache
+            .get_messages(resolved_pid, chat_name, 50, 0)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    RelayEvent::SyncSnapshot {
+        pid: resolved_pid,
+        instances,
+        chats,
+        active_chat: resolved_chat,
+        messages,
+        total_unread,
+        latest_seq: state.event_log.latest_seq(),
+        replayed_from_gap,
+        timestamp: Utc::now(),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -166,7 +316,8 @@ async fn main() {
 
     let args = Args::parse();
     let engine = Arc::new(WeChatEngine::new());
-    let (events_tx, _) = broadcast::channel::<RelayEvent>(256);
+    let (events_tx, _) = broadcast::channel::<SequencedEvent>(512);
+    let heartbeat_secs = args.heartbeat_secs.clamp(5, 90);
 
     let host_name = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("USER"))
@@ -186,11 +337,42 @@ async fn main() {
     let state = Arc::new(AppState {
         engine: engine.clone(),
         cache,
+        event_log: EventLog::default(),
+        idempotency: IdempotencyCache::default(),
         events_tx: events_tx.clone(),
         token: args.token.clone(),
         host_name,
+        started_at: Instant::now(),
+        heartbeat_secs,
+        public_url: args.public_url.clone(),
+        last_http_activity: AtomicU64::new(0),
         mcp_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
     });
+
+    // Spawn periodic heartbeat broadcaster (keeps Cloudflare Tunnel / Tailscale / NAT alive)
+    {
+        let hb_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(hb_state.heartbeat_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if hb_state.events_tx.receiver_count() == 0 {
+                    continue;
+                }
+                let latest_seq = hb_state.event_log.latest_seq();
+                let uptime_secs = hb_state.started_at.elapsed().as_secs();
+                let _ = hb_state.events_tx.send(SequencedEvent {
+                    seq: latest_seq,
+                    event: RelayEvent::Heartbeat {
+                        latest_seq,
+                        uptime_secs,
+                        timestamp: Utc::now(),
+                    },
+                });
+            }
+        });
+    }
 
     // Spawn periodic TTL cleanup task for uploaded & exported media directories
     if args.media_ttl_hours > 0 {
@@ -230,7 +412,9 @@ async fn main() {
             loop {
                 ticker.tick().await;
                 tick_count += 1;
-                if poll_state.events_tx.receiver_count() == 0 {
+                if poll_state.events_tx.receiver_count() == 0
+                    && !has_recent_http_activity(&poll_state, 30)
+                {
                     continue;
                 }
 
@@ -255,12 +439,15 @@ async fn main() {
                     .await;
                     if let Ok((insts, screen_locked)) = enriched {
                         let active_chat = insts.first().and_then(|i| i.active_chat.clone());
-                        let _ = poll_state.events_tx.send(RelayEvent::StatusChanged {
-                            active_chat,
-                            screen_locked,
-                            instances: insts,
-                            timestamp: Utc::now(),
-                        });
+                        publish_event(
+                            &poll_state,
+                            RelayEvent::StatusChanged {
+                                active_chat,
+                                screen_locked,
+                                instances: insts,
+                                timestamp: Utc::now(),
+                            },
+                        );
                     }
                 }
 
@@ -313,13 +500,16 @@ async fn main() {
 
                                 let _ = poll_state.cache.upsert_chats(target_pid, &chats);
 
-                                let _ = poll_state.events_tx.send(RelayEvent::UnreadUpdate {
-                                    pid: Some(target_pid),
-                                    chats,
-                                    deltas: deltas.clone(),
-                                    total_unread,
-                                    timestamp: Utc::now(),
-                                });
+                                publish_event(
+                                    &poll_state,
+                                    RelayEvent::UnreadUpdate {
+                                        pid: Some(target_pid),
+                                        chats,
+                                        deltas: deltas.clone(),
+                                        total_unread,
+                                        timestamp: Utc::now(),
+                                    },
+                                );
 
                                 // Active-chat live message diff push:
                                 // On unread deltas or every 3rd tick, capture the active chat's visible messages,
@@ -352,7 +542,8 @@ async fn main() {
                                                     &fetched,
                                                 ) {
                                                     if !newly_added.is_empty() {
-                                                        let _ = poll_state.events_tx.send(
+                                                        publish_event(
+                                                            &poll_state,
                                                             RelayEvent::NewMessages {
                                                                 pid: Some(target_pid),
                                                                 chat_name: active_name,
@@ -378,7 +569,10 @@ async fn main() {
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
-        .expose_headers([HeaderName::from_static("mcp-session-id")]);
+        .expose_headers([
+            HeaderName::from_static("mcp-session-id"),
+            HeaderName::from_static("x-relay-protocol-version"),
+        ]);
 
     let app = Router::new()
         .route("/", get(serve_desktop_ui))
@@ -387,6 +581,7 @@ async fn main() {
         .route("/api/v1/instances", get(instances_handler))
         .route("/api/v1/chats", get(chats_handler))
         .route("/api/v1/messages", get(messages_handler))
+        .route("/api/v1/sync", get(sync_handler))
         .route("/api/v1/cache/chats", get(cache_chats_handler))
         .route("/api/v1/cache/messages", get(cache_messages_handler))
         .route("/api/v1/cache/search", get(cache_search_handler))
@@ -395,6 +590,7 @@ async fn main() {
         .route("/api/v1/media/upload", post(media_upload_handler))
         .route("/api/v1/media/file", get(media_file_handler))
         .route("/api/v1/media/{id}", get(media_by_id_handler))
+        .route("/api/v1/avatars", get(avatar_handler))
         .route(
             "/mcp",
             post(mcp_http_handler)
@@ -406,14 +602,35 @@ async fn main() {
         .layer(cors)
         .with_state(state);
 
+    let (lan_ip, tailscale_ip) = detect_network_ips();
+    let port = args.bind.port();
     info!(
-        "wechat-relay listening on http://{} (WebSocket: ws://{}/ws, MCP HTTP: http://{}/mcp, Web UI: http://{}/)",
-        args.bind, args.bind, args.bind, args.bind
+        "wechat-relay v{} (protocol v{}) listening on http://{} (heartbeat: {}s)",
+        env!("CARGO_PKG_VERSION"),
+        RELAY_PROTOCOL_VERSION,
+        args.bind,
+        heartbeat_secs
     );
+    if !args.bind.ip().is_loopback() {
+        if let Some(ip) = lan_ip {
+            info!("  LAN URL:       http://{}:{} (Web UI / WS / MCP)", ip, port);
+        }
+        if let Some(ts) = tailscale_ip {
+            info!("  Tailscale URL: http://{}:{} (MagicDNS / Tailnet)", ts, port);
+        }
+    }
+    if let Some(ref pub_url) = args.public_url {
+        info!("  Public URL:    {}", pub_url);
+    } else {
+        info!(
+            "  Cloudflare Tunnel: cloudflared tunnel --url http://127.0.0.1:{}",
+            port
+        );
+    }
     if args.token.is_some() {
-        info!("Bearer token authentication is ENABLED");
+        info!("Bearer / X-Relay-Token authentication is ENABLED");
     } else if !args.bind.ip().is_loopback() {
-        warn!("Listening on non-loopback address WITHOUT --token! Consider setting --token for LAN/Tailscale.");
+        warn!("Listening on non-loopback address WITHOUT --token! Set --token for LAN/Tailscale/Cloudflare Tunnel.");
     }
 
     let listener = tokio::net::TcpListener::bind(args.bind)
@@ -427,14 +644,80 @@ async fn serve_desktop_ui() -> Html<&'static str> {
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "ok": true,
-        "service": "wechat-relay",
-        "version": env!("CARGO_PKG_VERSION"),
-        "host": state.host_name,
-        "subscribers": state.events_tx.receiver_count(),
-        "timestamp": Utc::now(),
-    }))
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                HeaderName::from_static("x-relay-protocol-version"),
+                "2",
+            ),
+        ],
+        Json(serde_json::json!({
+            "ok": true,
+            "service": "wechat-relay",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": RELAY_PROTOCOL_VERSION,
+            "host": state.host_name,
+            "subscribers": state.events_tx.receiver_count(),
+            "latest_seq": state.event_log.latest_seq(),
+            "heartbeat_secs": state.heartbeat_secs,
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+            "auth_required": state.token.is_some(),
+            "public_url": state.public_url,
+            "timestamp": Utc::now(),
+        })),
+    )
+}
+
+async fn sync_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SyncQuery>,
+) -> impl IntoResponse {
+    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+        );
+    }
+    touch_http_activity(&state);
+
+    let latest_seq = state.event_log.latest_seq();
+    let force_refresh = q.force_refresh.unwrap_or(false);
+
+    if let Some(since_seq) = q.since_seq {
+        if !force_refresh {
+            if let ReplayOutcome::Events(events) = state.event_log.replay_since(since_seq, q.pid) {
+                return (
+                    StatusCode::OK,
+                    Json(ToolResponse::ok_value(json!({
+                        "mode": "replay",
+                        "latest_seq": latest_seq,
+                        "since_seq": since_seq,
+                        "events": events,
+                    }))),
+                );
+            }
+        }
+    }
+
+    let snapshot = build_sync_snapshot(
+        &state,
+        q.pid,
+        q.active_chat,
+        force_refresh,
+        q.since_seq.is_some(),
+    )
+    .await;
+
+    (
+        StatusCode::OK,
+        Json(ToolResponse::ok_value(json!({
+            "mode": "snapshot",
+            "latest_seq": state.event_log.latest_seq(),
+            "snapshot": snapshot,
+        }))),
+    )
 }
 
 async fn status_handler(
@@ -565,6 +848,33 @@ fn cache_response(cache: &RelayCache, tool: &str, requested_pid: Option<i32>, re
     }
 }
 
+async fn avatar_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AvatarQuery>,
+) -> Response {
+    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    let trimmed = q.name.trim();
+    if trimmed.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Missing name").into_response();
+    }
+    let path = wechat_core::vision::avatar_path(trimmed);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "image/png"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "Avatar not cached yet").into_response(),
+    }
+}
+
 async fn cache_chats_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -689,19 +999,34 @@ async fn invoke_handler(
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
         );
     }
+    touch_http_activity(&state);
 
     let request_id = req
         .request_id
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let resp = execute_and_broadcast(&state, request_id, req.command).await;
+    let idempotency_key = req.idempotency_key.or_else(|| {
+        headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let resp = execute_and_broadcast(&state, request_id, idempotency_key, req.command).await;
     (StatusCode::OK, Json(resp))
 }
 
 async fn execute_and_broadcast(
     state: &Arc<AppState>,
     request_id: String,
+    idempotency_key: Option<String>,
     command: WeChatCommand,
 ) -> ToolResponse {
+    if let Some(ref key) = idempotency_key {
+        if let Some(cached) = state.idempotency.get(key) {
+            return cached;
+        }
+    }
+
     let tool_name = command.tool_name().to_string();
     let requested_pid = command.pid();
     let sent_info = match &command {
@@ -728,23 +1053,35 @@ async fn execute_and_broadcast(
 
     cache_response(&state.cache, &tool_name, resolved_pid, &resp);
 
-    let _ = state.events_tx.send(RelayEvent::ToolExecuted {
-        request_id,
-        tool: tool_name,
-        pid: resolved_pid,
-        ok: resp.ok,
-        timestamp: Utc::now(),
-    });
+    if let Some(key) = idempotency_key {
+        if resp.ok {
+            state.idempotency.insert(key, resp.clone());
+        }
+    }
+
+    publish_event(
+        state,
+        RelayEvent::ToolExecuted {
+            request_id,
+            tool: tool_name,
+            pid: resolved_pid,
+            ok: resp.ok,
+            timestamp: Utc::now(),
+        },
+    );
 
     if resp.ok {
         if let Some((chat_name, messages, file_count)) = sent_info {
-            let _ = state.events_tx.send(RelayEvent::MessageSent {
-                pid: resolved_pid,
-                chat_name,
-                messages,
-                file_count,
-                timestamp: Utc::now(),
-            });
+            publish_event(
+                state,
+                RelayEvent::MessageSent {
+                    pid: resolved_pid,
+                    chat_name,
+                    messages,
+                    file_count,
+                    timestamp: Utc::now(),
+                },
+            );
         }
     }
 
@@ -755,54 +1092,137 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<PidTokenQuery>,
+    Query(q): Query<WsConnectQuery>,
 ) -> impl IntoResponse {
     if !check_auth(&state.token, &headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let initial_pid = q.pid;
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state, initial_pid))
+    let initial_chat = q.active_chat;
+    let initial_last_seq = q.last_seq;
+    ws.on_upgrade(move |socket| {
+        handle_ws_client(socket, state, initial_pid, initial_chat, initial_last_seq)
+    })
 }
 
-async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: Option<i32>) {
+async fn send_replay_or_snapshot(
+    state: &Arc<AppState>,
+    reply_tx: &tokio::sync::mpsc::Sender<WsServerMessage>,
+    pid: Option<i32>,
+    active_chat: Option<String>,
+    since_seq: Option<u64>,
+    force_refresh: bool,
+) {
+    if let Some(seq) = since_seq {
+        if !force_refresh {
+            match state.event_log.replay_since(seq, pid) {
+                ReplayOutcome::Events(events) => {
+                    for ev in events {
+                        let _ = reply_tx
+                            .send(WsServerMessage::Event {
+                                seq: ev.seq,
+                                event: ev.event,
+                            })
+                            .await;
+                    }
+                    return;
+                }
+                ReplayOutcome::Gap { .. } => {}
+            }
+        }
+    }
+
+    let snapshot = build_sync_snapshot(state, pid, active_chat, force_refresh, since_seq.is_some()).await;
+    let latest_seq = state.event_log.latest_seq();
+    let _ = reply_tx
+        .send(WsServerMessage::Event {
+            seq: latest_seq,
+            event: snapshot,
+        })
+        .await;
+}
+
+async fn handle_ws_client(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    initial_pid: Option<i32>,
+    initial_chat: Option<String>,
+    initial_last_seq: Option<u64>,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut events_rx = state.events_tx.subscribe();
     let subscribed_pid = Arc::new(std::sync::Mutex::new(initial_pid));
+    let subscribed_chat = Arc::new(std::sync::Mutex::new(initial_chat.clone()));
 
-    // Send initial Connected event with enriched instances (including active_chat)
+    // Send initial Connected event with enriched instances + v2 protocol metadata
     let instances = tokio::task::spawn_blocking(|| {
         wechat_core::vision::find_wechat_instances_enriched(None)
     })
     .await
     .unwrap_or_default();
 
-    let welcome = WsServerMessage::Event(RelayEvent::Connected {
-        relay_version: env!("CARGO_PKG_VERSION").to_string(),
-        host_name: state.host_name.clone(),
-        instances,
-        timestamp: Utc::now(),
-    });
+    let latest_seq = state.event_log.latest_seq();
+    let welcome = WsServerMessage::Event {
+        seq: latest_seq,
+        event: RelayEvent::Connected {
+            relay_version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: RELAY_PROTOCOL_VERSION,
+            host_name: state.host_name.clone(),
+            instances,
+            latest_seq,
+            heartbeat_interval_ms: state.heartbeat_secs * 1000,
+            timestamp: Utc::now(),
+        },
+    };
     if let Ok(txt) = serde_json::to_string(&welcome) {
         let _ = ws_tx.send(Message::Text(txt.into())).await;
     }
 
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<WsServerMessage>(64);
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<WsServerMessage>(128);
 
-    // Writer task: forwards both broadcast events (filtered by subscribed_pid) and direct RPC results
+    // If client reconnected with ?last_seq=N, immediately replay missed events or push SyncSnapshot
+    if let Some(last_seq) = initial_last_seq {
+        let st = state.clone();
+        let tx = reply_tx.clone();
+        let chat = initial_chat.clone();
+        tokio::spawn(async move {
+            send_replay_or_snapshot(&st, &tx, initial_pid, chat, Some(last_seq), false).await;
+        });
+    }
+
+    // Writer task: forwards broadcast events (filtered by subscribed_pid), direct RPC results,
+    // protocol-level WS Ping keep-alives (for Cloudflare Tunnel / NAT), and auto-heals on lag.
     let sub_pid_writer = subscribed_pid.clone();
+    let sub_chat_writer = subscribed_chat.clone();
+    let writer_state = state.clone();
+    let ping_interval_secs = state.heartbeat_secs;
     let write_task = tokio::spawn(async move {
+        let mut ping_ticker = tokio::time::interval(Duration::from_secs(ping_interval_secs));
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume first immediate tick
+        ping_ticker.tick().await;
+
         loop {
             tokio::select! {
+                _ = ping_ticker.tick() => {
+                    // Protocol-level WebSocket Ping keeps Cloudflare Tunnel & Tailscale NATs open
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
                 recv_res = events_rx.recv() => {
                     match recv_res {
-                        Ok(ev) => {
+                        Ok(seq_ev) => {
                             let filter_pid = *sub_pid_writer.lock().unwrap_or_else(|e| e.into_inner());
-                            if let (Some(target), Some(ev_pid)) = (filter_pid, ev.pid()) {
+                            if let (Some(target), Some(ev_pid)) = (filter_pid, seq_ev.event.pid()) {
                                 if ev_pid != target {
                                     continue;
                                 }
                             }
-                            let msg = WsServerMessage::Event(ev);
+                            let msg = WsServerMessage::Event {
+                                seq: seq_ev.seq,
+                                event: seq_ev.event,
+                            };
                             if let Ok(txt) = serde_json::to_string(&msg) {
                                 if ws_tx.send(Message::Text(txt.into())).await.is_err() {
                                     break;
@@ -810,8 +1230,19 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: 
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!("WebSocket client lagged behind broadcast by {} events", skipped);
-                            continue;
+                            warn!("WebSocket client lagged by {} events; sending self-healing SyncSnapshot", skipped);
+                            let filter_pid = *sub_pid_writer.lock().unwrap_or_else(|e| e.into_inner());
+                            let active_chat = sub_chat_writer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let snapshot = build_sync_snapshot(&writer_state, filter_pid, active_chat, false, true).await;
+                            let msg = WsServerMessage::Event {
+                                seq: writer_state.event_log.latest_seq(),
+                                event: snapshot,
+                            };
+                            if let Ok(txt) = serde_json::to_string(&msg) {
+                                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -832,18 +1263,96 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: 
         }
     });
 
-    // Reader loop: handles client Invoke / Subscribe / Ping frames
+    // Reader loop: handles client Invoke / Subscribe / Sync / Ping frames
     while let Some(Ok(frame)) = ws_rx.next().await {
         match frame {
             Message::Text(txt) => match serde_json::from_str::<WsClientMessage>(&txt) {
                 Ok(WsClientMessage::Ping) => {
-                    let _ = reply_tx.send(WsServerMessage::Pong).await;
+                    let _ = reply_tx
+                        .send(WsServerMessage::Pong {
+                            server_time: Some(Utc::now()),
+                            latest_seq: state.event_log.latest_seq(),
+                        })
+                        .await;
                 }
-                Ok(WsClientMessage::Subscribe { pid }) => {
+                Ok(WsClientMessage::Subscribe {
+                    pid,
+                    active_chat,
+                    last_seq,
+                }) => {
                     *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner()) = pid;
+                    if active_chat.is_some() {
+                        *subscribed_chat.lock().unwrap_or_else(|e| e.into_inner()) =
+                            active_chat.clone();
+                    }
+                    let current_chat = subscribed_chat
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let latest = state.event_log.latest_seq();
+                    let _ = reply_tx
+                        .send(WsServerMessage::Event {
+                            seq: latest,
+                            event: RelayEvent::Subscribed {
+                                pid,
+                                active_chat: current_chat.clone(),
+                                latest_seq: latest,
+                                timestamp: Utc::now(),
+                            },
+                        })
+                        .await;
+                    if let Some(seq) = last_seq {
+                        let st = state.clone();
+                        let tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            send_replay_or_snapshot(&st, &tx, pid, current_chat, Some(seq), false)
+                                .await;
+                        });
+                    }
+                }
+                Ok(WsClientMessage::Sync {
+                    request_id,
+                    pid,
+                    active_chat,
+                    since_seq,
+                    force_refresh,
+                }) => {
+                    let effective_pid =
+                        pid.or_else(|| *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner()));
+                    let effective_chat = active_chat.or_else(|| {
+                        subscribed_chat
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                    });
+                    let st = state.clone();
+                    let tx = reply_tx.clone();
+                    tokio::spawn(async move {
+                        send_replay_or_snapshot(
+                            &st,
+                            &tx,
+                            effective_pid,
+                            effective_chat,
+                            since_seq,
+                            force_refresh,
+                        )
+                        .await;
+                        if let Some(req_id) = request_id {
+                            let _ = tx
+                                .send(WsServerMessage::Result {
+                                    request_id: req_id,
+                                    response: ToolResponse::ok_value(json!({
+                                        "synced": true,
+                                        "latest_seq": st.event_log.latest_seq(),
+                                    })),
+                                })
+                                .await;
+                        }
+                    });
                 }
                 Ok(WsClientMessage::Invoke {
                     request_id,
+                    idempotency_key,
                     mut command,
                 }) => {
                     if let Some(sub_pid) = *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -852,8 +1361,13 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: 
                     let st = state.clone();
                     let tx = reply_tx.clone();
                     tokio::spawn(async move {
-                        let response =
-                            execute_and_broadcast(&st, request_id.clone(), command).await;
+                        let response = execute_and_broadcast(
+                            &st,
+                            request_id.clone(),
+                            idempotency_key,
+                            command,
+                        )
+                        .await;
                         let _ = tx
                             .send(WsServerMessage::Result {
                                 request_id,
@@ -865,6 +1379,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>, initial_pid: 
                 Err(err) => {
                     let _ = reply_tx
                         .send(WsServerMessage::Error {
+                            request_id: None,
                             message: format!("Invalid WS message: {}", err),
                         })
                         .await;
@@ -1109,8 +1624,14 @@ async fn mcp_http_handler(
             let tagged = json!({ "tool": tool_name, "args": arguments });
             match serde_json::from_value::<WeChatCommand>(tagged) {
                 Ok(cmd) => {
+                    touch_http_activity(&state);
                     let req_id = Uuid::new_v4().to_string();
-                    let tool_resp = execute_and_broadcast(&state, req_id, cmd).await;
+                    let idem_key = headers
+                        .get("idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let tool_resp = execute_and_broadcast(&state, req_id, idem_key, cmd).await;
                     let text = serde_json::to_string_pretty(&tool_resp).unwrap_or_default();
                     json!({
                         "jsonrpc": "2.0",
@@ -1171,8 +1692,33 @@ async fn mcp_sse_handler(
         }
     }
 
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let backlog: std::collections::VecDeque<SequencedEvent> = match last_event_id {
+        Some(since_seq) => match state.event_log.replay_since(since_seq, None) {
+            ReplayOutcome::Events(evs) => evs.into(),
+            ReplayOutcome::Gap { .. } => std::collections::VecDeque::new(),
+        },
+        None => std::collections::VecDeque::new(),
+    };
+
     let rx = state.events_tx.subscribe();
-    let event_stream = stream::unfold(rx, |mut rx| async move {
+    let event_stream = stream::unfold((backlog, rx), |(mut backlog, mut rx)| async move {
+        if let Some(ev) = backlog.pop_front() {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/wechat/event",
+                "params": ev
+            });
+            let data = serde_json::to_string(&payload).unwrap_or_default();
+            return Some((
+                Ok::<SseEvent, Infallible>(SseEvent::default().id(ev.seq.to_string()).data(data)),
+                (backlog, rx),
+            ));
+        }
         loop {
             match rx.recv().await {
                 Ok(ev) => {
@@ -1182,7 +1728,12 @@ async fn mcp_sse_handler(
                         "params": ev
                     });
                     let data = serde_json::to_string(&payload).unwrap_or_default();
-                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(data)), rx));
+                    return Some((
+                        Ok::<SseEvent, Infallible>(
+                            SseEvent::default().id(ev.seq.to_string()).data(data),
+                        ),
+                        (backlog, rx),
+                    ));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
@@ -1190,9 +1741,22 @@ async fn mcp_sse_handler(
         }
     });
 
-    Sse::new(event_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    let mut response = Sse::new(event_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("keep-alive"),
+        )
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
 }
 
 async fn mcp_delete_handler(

@@ -1011,6 +1011,8 @@ struct GlobalSearchTabView: View {
 
 struct SettingsTabView: View {
     @ObservedObject var client: WeChatRelayClient
+    @State private var probeResult: String? = nil
+    @State private var isProbing = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1026,9 +1028,9 @@ struct SettingsTabView: View {
             Rectangle().fill(WeChatTheme.divider).frame(height: 1)
 
             Form {
-                Section("WeChat Relay Connection") {
-                    TextField("Relay Server URL", text: $client.relayURL)
-                    SecureField("Bearer Token (optional)", text: $client.token)
+                Section("WeChat Relay Connection (LAN · Tailscale · Cloudflare Tunnel)") {
+                    TextField("Relay Server URL", text: $client.relayURL, prompt: Text("http://127.0.0.1:8765 or https://wechat.example.com"))
+                    SecureField("Bearer Token (recommended for LAN/Tunnel)", text: $client.token)
                     HStack {
                         Circle()
                             .fill(client.isConnected ? WeChatTheme.green : WeChatTheme.badgeRed)
@@ -1038,10 +1040,40 @@ struct SettingsTabView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer()
-                        Button("Reconnect") { client.connect() }
+                        Button(isProbing ? "Testing..." : "Test") {
+                            isProbing = true
+                            Task {
+                                let res = await client.testConnection()
+                                probeResult = res.detail
+                                isProbing = false
+                            }
+                        }
+                        .disabled(isProbing)
+                        .fixedSize()
+                        Button("Sync") {
+                            Task { await client.syncNow(forceRefresh: true) }
+                        }
+                        .fixedSize()
+                        Button("Reconnect") { client.connect(resetSeq: false) }
                             .buttonStyle(.borderedProminent)
                             .tint(WeChatTheme.green)
                             .fixedSize()
+                    }
+                    HStack(spacing: 12) {
+                        Text("Protocol v\(client.protocolVersion)")
+                        Text("Seq #\(client.lastEventSeq)")
+                        if let ms = client.latencyMs {
+                            Text("RTT \(ms) ms")
+                        }
+                        Text(client.networkStatus)
+                    }
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    if let probeResult {
+                        Text(probeResult)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
 

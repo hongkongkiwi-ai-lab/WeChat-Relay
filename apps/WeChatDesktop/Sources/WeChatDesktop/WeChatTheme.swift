@@ -106,6 +106,73 @@ enum WeChatTheme {
     })
 }
 
+// MARK: - Real Contact Avatar Cache (served from wechat-relay /api/v1/avatars)
+
+@MainActor
+final class AvatarCache: ObservableObject {
+    static let shared = AvatarCache()
+
+    @Published private(set) var images: [String: NSImage] = [:]
+    private var inFlight: Set<String> = []
+    private var lastMissAt: [String: Date] = [:]
+    private var relayURL: String = ProcessInfo.processInfo.environment["WECHAT_RELAY_URL"]
+        ?? UserDefaults.standard.string(forKey: "wechat_relay_url")
+        ?? "http://127.0.0.1:8765"
+    private var token: String = ProcessInfo.processInfo.environment["WECHAT_RELAY_TOKEN"]
+        ?? UserDefaults.standard.string(forKey: "wechat_relay_token")
+        ?? ""
+
+    func configure(relayURL: String, token: String) {
+        let normalized = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if self.relayURL != normalized || self.token != token {
+            self.relayURL = normalized
+            self.token = token
+            self.lastMissAt.removeAll()
+        }
+    }
+
+    func image(for name: String) -> NSImage? {
+        images[name.trimmingCharacters(in: .whitespacesAndNewlines)]
+    }
+
+    func loadIfNeeded(name: String) {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, images[key] == nil, !inFlight.contains(key) else { return }
+        if let missed = lastMissAt[key], Date().timeIntervalSince(missed) < 30 { return }
+
+        guard var comps = URLComponents(string: "\(relayURL)/api/v1/avatars") else { return }
+        var items = [URLQueryItem(name: "name", value: key)]
+        if !token.isEmpty {
+            items.append(URLQueryItem(name: "token", value: token))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { return }
+
+        inFlight.insert(key)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        Task {
+            defer { self.inFlight.remove(key) }
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let img = NSImage(data: data) {
+                    self.images[key] = img
+                    self.lastMissAt.removeValue(forKey: key)
+                } else {
+                    self.lastMissAt[key] = Date()
+                }
+            } catch {
+                self.lastMissAt[key] = Date()
+            }
+        }
+    }
+}
+
 // MARK: - Official 4pt-Radius Square Avatar
 
 struct WeChatAvatar: View {
@@ -113,6 +180,8 @@ struct WeChatAvatar: View {
     var size: CGFloat = 40
     var cornerRadius: CGFloat = 4
     var customColor: Color? = nil
+
+    @ObservedObject private var cache = AvatarCache.shared
 
     private var color: Color {
         if let customColor { return customColor }
@@ -139,20 +208,35 @@ struct WeChatAvatar: View {
     }
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [color, color.opacity(0.82)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            Text(initials)
-                .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white)
+        Group {
+            if customColor == nil, let realImage = cache.image(for: name) {
+                Image(nsImage: realImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [color, color.opacity(0.82)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Text(initials)
+                        .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: size, height: size)
+            }
         }
-        .frame(width: size, height: size)
+        .onAppear {
+            if customColor == nil {
+                cache.loadIfNeeded(name: name)
+            }
+        }
     }
 }
 

@@ -71,38 +71,82 @@ impl Backend {
                 token,
             } => {
                 let url = format!("{}/api/v1/invoke", base_url.trim_end_matches('/'));
+                // Generate a stable request + idempotency key so retries over Cloudflare Tunnel /
+                // Tailscale / flaky Wi-Fi never double-send messages.
+                let req_id = format!(
+                    "mcp-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                );
                 let req_body = InvokeRequest {
-                    request_id: None,
+                    request_id: Some(req_id.clone()),
+                    idempotency_key: Some(req_id.clone()),
                     command,
                 };
-                let mut req = client.post(&url).json(&req_body);
-                if let Some(t) = token {
-                    req = req.bearer_auth(t);
-                }
-                match req.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if !status.is_success() {
+
+                let max_attempts = 3u32;
+                let mut last_err: Option<ToolResponse> = None;
+                for attempt in 1..=max_attempts {
+                    let mut req = client
+                        .post(&url)
+                        .header("Idempotency-Key", &req_id)
+                        .json(&req_body);
+                    if let Some(t) = token {
+                        req = req.bearer_auth(t);
+                    }
+                    match req.send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if status.is_success() {
+                                return match resp.json::<ToolResponse>().await {
+                                    Ok(tr) => tr,
+                                    Err(e) => ToolResponse::err(
+                                        "relay_decode_error",
+                                        format!("Failed to decode relay response: {}", e),
+                                    ),
+                                };
+                            }
                             let body = resp.text().await.unwrap_or_default();
-                            return ToolResponse::err(
+                            let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504 | 520..=526);
+                            let err_resp = ToolResponse::err(
                                 "relay_http_error",
                                 format!("wechat-relay returned HTTP {}: {}", status, body),
                             );
+                            if retryable && attempt < max_attempts {
+                                last_err = Some(err_resp);
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    350 * (1 << (attempt - 1)),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            return err_resp;
                         }
-                        match resp.json::<ToolResponse>().await {
-                            Ok(tr) => tr,
-                            Err(e) => ToolResponse::err(
-                                "relay_decode_error",
-                                format!("Failed to decode relay response: {}", e),
-                            ),
+                        Err(e) => {
+                            let err_resp = ToolResponse::err(
+                                "relay_unreachable",
+                                format!("Failed to reach wechat-relay at {}: {}", url, e),
+                            )
+                            .with_hint(
+                                "Ensure wechat-relay is running on the host Mac and reachable over LAN, Tailscale, or Cloudflare Tunnel.",
+                            );
+                            if attempt < max_attempts && (e.is_connect() || e.is_timeout() || e.is_request()) {
+                                last_err = Some(err_resp);
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    350 * (1 << (attempt - 1)),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            return err_resp;
                         }
                     }
-                    Err(e) => ToolResponse::err(
-                        "relay_unreachable",
-                        format!("Failed to reach wechat-relay at {}: {}", url, e),
-                    )
-                    .with_hint("Ensure wechat-relay is running on the host Mac and reachable."),
                 }
+                last_err.unwrap_or_else(|| {
+                    ToolResponse::err("relay_unreachable", "Failed to reach wechat-relay.")
+                })
             }
         }
     }

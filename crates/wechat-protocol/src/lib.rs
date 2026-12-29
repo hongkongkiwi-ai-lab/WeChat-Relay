@@ -71,25 +71,80 @@ mod tests {
     fn ws_frame_serialization() {
         let req = WsClientMessage::Invoke {
             request_id: "req-1".into(),
+            idempotency_key: Some("idem-42".into()),
             command: WeChatCommand::WechatStatus { pid: None },
         };
         let s = serde_json::to_string(&req).unwrap();
         let parsed: WsClientMessage = serde_json::from_str(&s).unwrap();
         match parsed {
-            WsClientMessage::Invoke { request_id, command } => {
+            WsClientMessage::Invoke {
+                request_id,
+                idempotency_key,
+                command,
+            } => {
                 assert_eq!(request_id, "req-1");
+                assert_eq!(idempotency_key.as_deref(), Some("idem-42"));
                 assert_eq!(command.tool_name(), "wechat_status");
             }
             _ => panic!("expected Invoke"),
         }
 
-        let sub = WsClientMessage::Subscribe { pid: Some(1746) };
-        let s2 = serde_json::to_string(&sub).unwrap();
-        let parsed2: WsClientMessage = serde_json::from_str(&s2).unwrap();
-        match parsed2 {
-            WsClientMessage::Subscribe { pid } => assert_eq!(pid, Some(1746)),
+        // Legacy v1 Subscribe JSON without active_chat/last_seq still parses cleanly
+        let legacy_sub: WsClientMessage =
+            serde_json::from_str(r#"{"kind":"subscribe","pid":1746}"#).unwrap();
+        match legacy_sub {
+            WsClientMessage::Subscribe {
+                pid,
+                active_chat,
+                last_seq,
+            } => {
+                assert_eq!(pid, Some(1746));
+                assert_eq!(active_chat, None);
+                assert_eq!(last_seq, None);
+            }
             _ => panic!("expected Subscribe"),
         }
+
+        // v2 Sync frame
+        let sync_msg = WsClientMessage::Sync {
+            request_id: Some("sync-1".into()),
+            pid: Some(728),
+            active_chat: Some("Alice".into()),
+            since_seq: Some(12),
+            force_refresh: true,
+        };
+        let sync_json = serde_json::to_string(&sync_msg).unwrap();
+        let parsed_sync: WsClientMessage = serde_json::from_str(&sync_json).unwrap();
+        match parsed_sync {
+            WsClientMessage::Sync {
+                pid,
+                active_chat,
+                since_seq,
+                force_refresh,
+                ..
+            } => {
+                assert_eq!(pid, Some(728));
+                assert_eq!(active_chat.as_deref(), Some("Alice"));
+                assert_eq!(since_seq, Some(12));
+                assert!(force_refresh);
+            }
+            _ => panic!("expected Sync"),
+        }
+
+        // WsServerMessage::Event flattens type + seq at top level for backwards compat
+        let srv_msg = WsServerMessage::Event {
+            seq: 99,
+            event: RelayEvent::Heartbeat {
+                latest_seq: 99,
+                uptime_secs: 120,
+                timestamp: chrono::Utc::now(),
+            },
+        };
+        let srv_val: serde_json::Value = serde_json::to_value(&srv_msg).unwrap();
+        assert_eq!(srv_val["kind"], "event");
+        assert_eq!(srv_val["type"], "heartbeat");
+        assert_eq!(srv_val["seq"], 99);
+        assert_eq!(srv_val["latest_seq"], 99);
     }
 
     #[test]
