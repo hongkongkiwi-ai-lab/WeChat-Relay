@@ -2,7 +2,7 @@ class WechatRelay < Formula
   desc "2-way HTTPS/WSS WeChat Relay server + MCP server for macOS"
   homepage "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay"
   url "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay.git", branch: "main"
-  version "0.1.0"
+  version "0.1.1"
   license "MIT"
 
   depends_on "rust" => :build
@@ -15,7 +15,7 @@ class WechatRelay < Formula
   end
 
   service do
-    run [opt_bin/"wechat-relay", "--bind", "127.0.0.1:8765"]
+    run [opt_bin/"wechat-relay", "--bind", "127.0.0.1:8765", "--auto-update"]
     keep_alive true
     log_path var/"log/wechat-relay.log"
     error_log_path var/"log/wechat-relay.error.log"
