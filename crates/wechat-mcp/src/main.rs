@@ -1,12 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use wechat_core::WeChatEngine;
-use wechat_protocol::{InvokeRequest, ToolResponse, WeChatCommand};
+use wechat_protocol::{
+    ChatMessage, ChatSession, InvokeRequest, MessageSender, SearchHit, ToolResponse, WeChatCommand,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,8 +32,17 @@ struct Args {
     #[arg(long, global = true, env = "WECHAT_RELAY_TLS_CA")]
     tls_ca: Option<PathBuf>,
 
+    /// Optional SHA-256 hex fingerprint of the remote wechat-relay TLS certificate to pin.
+    #[arg(long, global = true, env = "WECHAT_RELAY_TLS_PIN")]
+    tls_pin: Option<String>,
+
     /// Accept self-signed TLS certificates when connecting to a LAN/Tailscale https:// wechat-relay.
-    #[arg(long, global = true, env = "WECHAT_RELAY_TLS_INSECURE", default_value_t = false)]
+    #[arg(
+        long,
+        global = true,
+        env = "WECHAT_RELAY_TLS_INSECURE",
+        default_value_t = false
+    )]
     tls_insecure: bool,
 
     /// Optional default WeChat PID to target when a tool call omits `pid`.
@@ -92,11 +105,63 @@ enum Backend {
         client: reqwest::Client,
         base_url: String,
         token: Option<String>,
+        tls_pin: Option<String>,
     },
 }
 
+fn normalize_tls_pin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let hex: String = stripped
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' '))
+        .collect::<String>()
+        .to_lowercase();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(
+            "Invalid --tls-pin value: expected 64 hex characters (SHA-256 fingerprint)".to_string(),
+        );
+    }
+    Ok(hex)
+}
+
+fn verify_response_tls_pin(
+    resp: &reqwest::Response,
+    expected_pin: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = expected_pin else {
+        return Ok(());
+    };
+    let tls_info = resp
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .ok_or_else(|| {
+            "TLS certificate pinning requires an https:// relay URL with TLS peer info".to_string()
+        })?;
+    let der = tls_info.peer_certificate().ok_or_else(|| {
+        "Remote server did not provide a peer TLS certificate for --tls-pin verification"
+            .to_string()
+    })?;
+    let digest = Sha256::digest(der);
+    let actual: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+    if actual != expected {
+        return Err(format!(
+            "TLS certificate pin mismatch: expected {}, got {}",
+            expected, actual
+        ));
+    }
+    Ok(())
+}
+
 impl Backend {
-    fn attach_auth(&self, req: reqwest::RequestBuilder, token: &Option<String>) -> reqwest::RequestBuilder {
+    fn attach_auth(
+        &self,
+        req: reqwest::RequestBuilder,
+        token: &Option<String>,
+    ) -> reqwest::RequestBuilder {
         if let Some(t) = token {
             req.bearer_auth(t).header("X-Relay-Token", t)
         } else {
@@ -116,6 +181,7 @@ impl Backend {
                 client,
                 base_url,
                 token,
+                tls_pin,
             } => {
                 let url = format!("{}/api/v1/invoke", base_url.trim_end_matches('/'));
                 // Generate a stable request_id + idempotency key so retries over Cloudflare Tunnel / Tailscale / flaky Wi-Fi never double-send messages.
@@ -141,6 +207,10 @@ impl Backend {
                     req = self.attach_auth(req, token);
                     match req.send().await {
                         Ok(resp) => {
+                            if let Err(pin_err) = verify_response_tls_pin(&resp, tls_pin.as_deref())
+                            {
+                                return ToolResponse::err("tls_pin_mismatch", pin_err);
+                            }
                             let status = resp.status();
                             if status.is_success() {
                                 return match resp.json::<ToolResponse>().await {
@@ -152,10 +222,8 @@ impl Backend {
                                 };
                             }
                             let body = resp.text().await.unwrap_or_default();
-                            let retryable = matches!(
-                                status.as_u16(),
-                                429 | 502 | 503 | 504 | 520..=526
-                            );
+                            let retryable =
+                                matches!(status.as_u16(), 429 | 502 | 503 | 504 | 520..=526);
                             let err_resp = ToolResponse::err(
                                 "relay_http_error",
                                 format!("WeChat-relay returned HTTP {}: {}", status, body),
@@ -205,6 +273,7 @@ impl Backend {
                 client,
                 base_url,
                 token,
+                tls_pin,
             } => {
                 let url = format!("{}{}", base_url.trim_end_matches('/'), path);
                 let req = self.attach_auth(client.get(&url), token);
@@ -212,6 +281,7 @@ impl Backend {
                     .send()
                     .await
                     .map_err(|e| format!("Failed to reach relay {}: {}", url, e))?;
+                verify_response_tls_pin(&resp, tls_pin.as_deref())?;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
@@ -221,15 +291,29 @@ impl Backend {
                     .await
                     .map_err(|e| format!("Invalid JSON from relay: {}", e))
             }
-            Backend::Local(_) => Err("SQLite cache endpoints require --relay mode (or run wechat-relay).".to_string()),
+            Backend::Local(_) => Err(
+                "SQLite cache endpoints require --relay mode (or run wechat-relay).".to_string(),
+            ),
         }
     }
 
-    async fn execute_cache_tool(&self, tool_name: &str, args: &Value, default_pid: Option<i32>) -> Option<ToolResponse> {
+    async fn execute_cache_tool(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        default_pid: Option<i32>,
+    ) -> Option<ToolResponse> {
         match tool_name {
             "list_cached_chats" => {
-                let pid = args.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32).or(default_pid);
-                let unread_only = args.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32)
+                    .or(default_pid);
+                let unread_only = args
+                    .get("unread_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 match self {
                     Backend::Remote { .. } => {
@@ -246,10 +330,26 @@ impl Backend {
                         }
                     }
                     Backend::Local(_) => {
-                        // Fallback to live sidebar scan in local-only mode
+                        let db_path = default_local_cache_path();
+                        if db_path.exists() {
+                            let res = tokio::task::spawn_blocking(move || {
+                                local_cache_list_chats(&db_path, pid, unread_only, limit)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            return Some(match res {
+                                Ok(chats) => ToolResponse::ok_value(json!({
+                                    "source": "sqlite_cache",
+                                    "count": chats.len(),
+                                    "chats": chats,
+                                })),
+                                Err(e) => ToolResponse::err("cache_error", e),
+                            });
+                        }
+                        // Fallback to live sidebar scan only if local SQLite cache DB does not exist
                         let mut cmd = WeChatCommand::ListRecentChats {
                             limit,
-                            unread_only: false,
+                            unread_only,
                             pid,
                         };
                         if let Some(p) = default_pid {
@@ -262,9 +362,18 @@ impl Backend {
             "get_cached_messages" => {
                 let chat_name = match args.get("chat_name").and_then(|v| v.as_str()) {
                     Some(s) if !s.trim().is_empty() => s.to_string(),
-                    _ => return Some(ToolResponse::err("invalid_arguments", "Missing required 'chat_name'")),
+                    _ => {
+                        return Some(ToolResponse::err(
+                            "invalid_arguments",
+                            "Missing required 'chat_name'",
+                        ));
+                    }
                 };
-                let pid = args.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32).or(default_pid);
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32)
+                    .or(default_pid);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 match self {
@@ -283,6 +392,24 @@ impl Backend {
                         }
                     }
                     Backend::Local(_) => {
+                        let db_path = default_local_cache_path();
+                        if db_path.exists() {
+                            let cname = chat_name.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                local_cache_get_messages(&db_path, pid, &cname, limit, offset)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            return Some(match res {
+                                Ok(messages) => ToolResponse::ok_value(json!({
+                                    "source": "sqlite_cache",
+                                    "chat_name": chat_name,
+                                    "count": messages.len(),
+                                    "messages": messages,
+                                })),
+                                Err(e) => ToolResponse::err("cache_error", e),
+                            });
+                        }
                         let mut cmd = WeChatCommand::FetchMessagesByChat {
                             chat_name,
                             limit,
@@ -301,14 +428,24 @@ impl Backend {
             "search_cached_messages" => {
                 let query = match args.get("query").and_then(|v| v.as_str()) {
                     Some(s) if !s.trim().is_empty() => s.to_string(),
-                    _ => return Some(ToolResponse::err("invalid_arguments", "Missing required 'query'")),
+                    _ => {
+                        return Some(ToolResponse::err(
+                            "invalid_arguments",
+                            "Missing required 'query'",
+                        ));
+                    }
                 };
-                let pid = args.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32).or(default_pid);
+                let pid = args
+                    .get("pid")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32)
+                    .or(default_pid);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
                 match self {
                     Backend::Remote { .. } => {
                         let encoded = url_encode(&query);
-                        let mut path = format!("/api/v1/cache/search?q={}&limit={}", encoded, limit);
+                        let mut path =
+                            format!("/api/v1/cache/search?q={}&limit={}", encoded, limit);
                         if let Some(p) = pid {
                             path.push_str(&format!("&pid={}", p));
                         }
@@ -318,6 +455,24 @@ impl Backend {
                         }
                     }
                     Backend::Local(_) => {
+                        let db_path = default_local_cache_path();
+                        if db_path.exists() {
+                            let q = query.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                local_cache_search_messages(&db_path, pid, &q, limit)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            return Some(match res {
+                                Ok(hits) => ToolResponse::ok_value(json!({
+                                    "source": "sqlite_cache",
+                                    "query": query,
+                                    "count": hits.len(),
+                                    "hits": hits,
+                                })),
+                                Err(e) => ToolResponse::err("cache_error", e),
+                            });
+                        }
                         let mut cmd = WeChatCommand::SearchChatMessages {
                             query,
                             chat_name: None,
@@ -345,7 +500,9 @@ impl Backend {
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
                 }
                 Backend::Local(_) => {
-                    let tr = self.execute(WeChatCommand::WechatStatus { pid: None }).await;
+                    let tr = self
+                        .execute(WeChatCommand::WechatStatus { pid: None })
+                        .await;
                     serde_json::to_string_pretty(&tr).map_err(|e| e.to_string())
                 }
             };
@@ -363,7 +520,16 @@ impl Backend {
                     let val = self.fetch_remote_json("/api/v1/cache/stats").await?;
                     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
                 }
-                Backend::Local(_) => Ok(json!({ "mode": "local", "note": "Run wechat-relay for persistent SQLite FTS5 cache stats." }).to_string()),
+                Backend::Local(_) => {
+                    let db_path = default_local_cache_path();
+                    if db_path.exists() {
+                        let val = tokio::task::spawn_blocking(move || local_cache_stats(&db_path))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))?;
+                        return serde_json::to_string_pretty(&val).map_err(|e| e.to_string());
+                    }
+                    Ok(json!({ "mode": "local", "note": "Run wechat-relay for persistent SQLite FTS5 cache stats." }).to_string())
+                }
             };
         }
         if let Some(rest) = uri.strip_prefix("wechat://chats/") {
@@ -376,7 +542,9 @@ impl Backend {
                         None,
                     )
                     .await
-                    .unwrap_or_else(|| ToolResponse::err("resource_error", "Failed to read messages"));
+                    .unwrap_or_else(|| {
+                        ToolResponse::err("resource_error", "Failed to read messages")
+                    });
                 return serde_json::to_string_pretty(&tr).map_err(|e| e.to_string());
             }
         }
@@ -389,7 +557,9 @@ impl Backend {
                     None,
                 )
                 .await
-                .unwrap_or_else(|| ToolResponse::err("resource_error", "Failed to search messages"));
+                .unwrap_or_else(|| {
+                    ToolResponse::err("resource_error", "Failed to search messages")
+                });
             return serde_json::to_string_pretty(&tr).map_err(|e| e.to_string());
         }
         Err(format!("Unknown WeChat MCP resource URI: {}", uri))
@@ -478,6 +648,10 @@ fn build_stdio_mcp_entry(args: &Args) -> Value {
         cli_args.push("--tls-ca".to_string());
         cli_args.push(ca.display().to_string());
     }
+    if let Some(ref pin) = args.tls_pin {
+        cli_args.push("--tls-pin".to_string());
+        cli_args.push(pin.clone());
+    }
     if args.tls_insecure {
         cli_args.push("--tls-insecure".to_string());
     }
@@ -530,6 +704,17 @@ fn install_mcp_config(path: &PathBuf, entry: &Value, dry_run: bool) -> Result<()
     }
     std::fs::write(path, format!("{}\n", rendered))
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            format!(
+                "Failed to set 0600 permissions on {}: {}",
+                path.display(),
+                e
+            )
+        })?;
+    }
     println!("✅ Installed `wechat` MCP server into {}", path.display());
     Ok(())
 }
@@ -608,9 +793,18 @@ async fn main() {
 
     let backend = match args.relay {
         Some(base_url) => {
+            let tls_pin = args.tls_pin.as_deref().map(|raw| {
+                normalize_tls_pin(raw).unwrap_or_else(|e| {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(2);
+                })
+            });
             let mut builder = reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(90));
+            if tls_pin.is_some() {
+                builder = builder.tls_info(true);
+            }
             if let Some(ref ca_path) = args.tls_ca {
                 let pem = std::fs::read(ca_path).unwrap_or_else(|e| {
                     panic!("Failed to read --tls-ca file {}: {}", ca_path.display(), e)
@@ -620,14 +814,35 @@ async fn main() {
                 });
                 builder = builder.add_root_certificate(cert);
             }
-            if args.tls_insecure {
+            if args.tls_insecure || (tls_pin.is_some() && args.tls_ca.is_none()) {
                 builder = builder.danger_accept_invalid_certs(true);
             }
             let client = builder.build().expect("Failed to build HTTP/TLS client");
+            // When --tls-pin is set, verify the peer certificate on unauthenticated /health
+            // before sending any bearer tokens.
+            if let Some(ref pin) = tls_pin {
+                let health_url = format!("{}/health", base_url.trim_end_matches('/'));
+                match client.get(&health_url).send().await {
+                    Ok(resp) => {
+                        if let Err(e) = verify_response_tls_pin(&resp, Some(pin.as_str())) {
+                            eprintln!("Error: {}", e);
+                            std::process::exit(2);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Initial --tls-pin probe to {} failed (will still enforce pin on every request): {}",
+                            health_url,
+                            e
+                        );
+                    }
+                }
+            }
             Backend::Remote {
                 client,
                 base_url,
                 token: args.token,
+                tls_pin,
             }
         }
         None => Backend::Local(Arc::new(WeChatEngine::new())),
@@ -649,7 +864,9 @@ async fn main() {
                     jsonrpc: "2.0",
                     id: Value::Null,
                     result: None,
-                    error: Some(json!({ "code": -32700, "message": format!("Parse error: {}", e) })),
+                    error: Some(
+                        json!({ "code": -32700, "message": format!("Parse error: {}", e) }),
+                    ),
                 };
                 write_json(&mut stdout, &err).await;
                 continue;
@@ -746,8 +963,16 @@ async fn main() {
                 error: None,
             },
             "prompts/get" => {
-                let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let p_args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let p_args = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 match wechat_protocol::render_mcp_prompt(name, &p_args) {
                     Some(rendered) => JsonRpcResponse {
                         jsonrpc: "2.0",
@@ -759,7 +984,9 @@ async fn main() {
                         jsonrpc: "2.0",
                         id,
                         result: None,
-                        error: Some(json!({ "code": -32602, "message": format!("Unknown prompt: {}", name) })),
+                        error: Some(
+                            json!({ "code": -32602, "message": format!("Unknown prompt: {}", name) }),
+                        ),
                     },
                 }
             }
@@ -811,7 +1038,9 @@ async fn main() {
                 jsonrpc: "2.0",
                 id,
                 result: None,
-                error: Some(json!({ "code": -32601, "message": format!("Method not found: {}", other) })),
+                error: Some(
+                    json!({ "code": -32601, "message": format!("Method not found: {}", other) }),
+                ),
             },
         };
 
@@ -824,5 +1053,381 @@ async fn write_json(stdout: &mut tokio::io::Stdout, resp: &JsonRpcResponse) {
         s.push('\n');
         let _ = stdout.write_all(s.as_bytes()).await;
         let _ = stdout.flush().await;
+    }
+}
+
+fn default_local_cache_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("WeChatRelay")
+        .join("cache.db")
+}
+
+fn open_local_cache_ro(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        format!(
+            "Failed to open local SQLite cache {}: {}",
+            path.display(),
+            e
+        )
+    })?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    Ok(conn)
+}
+
+fn map_chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSession> {
+    Ok(ChatSession {
+        name: row.get(0)?,
+        unread: row.get::<_, i32>(1)? != 0,
+        unread_count: row.get::<_, Option<i64>>(2)?.map(|v| v as u32),
+        muted: row.get::<_, i32>(3)? != 0,
+        pinned: row.get::<_, i32>(4)? != 0,
+        mentioned_me: row.get::<_, i32>(5)? != 0,
+        has_draft: row.get::<_, i32>(6)? != 0,
+        time: row.get(7)?,
+        preview: row.get(8)?,
+        is_active: row.get::<_, i32>(9)? != 0,
+    })
+}
+
+fn map_msg_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    let sender_str: String = row.get(0)?;
+    let sender = match sender_str.as_str() {
+        "SELF" => MessageSender::SelfUser,
+        "SYSTEM" => MessageSender::System,
+        _ => MessageSender::Other,
+    };
+    Ok(ChatMessage {
+        sender,
+        sender_name: row.get(1)?,
+        text: row.get(2)?,
+        msg_type: row.get(3)?,
+        time: row.get(4)?,
+        is_voice: Some(row.get::<_, i32>(5)? != 0),
+        voice_transcribed: Some(row.get::<_, i32>(6)? != 0),
+        voice_duration_sec: row.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+        quoted_text: row.get(8)?,
+        forwarded_messages: None,
+    })
+}
+
+fn map_search_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let sender: String = row.get(1)?;
+    let sender_name: Option<String> = row.get(2)?;
+    Ok(SearchHit {
+        chat_name: row.get(0)?,
+        sender: Some(sender_name.unwrap_or(sender)),
+        text: row.get(3)?,
+        time: row.get(4)?,
+        category: row.get(5)?,
+    })
+}
+
+fn local_cache_list_chats(
+    path: &Path,
+    pid: Option<i32>,
+    unread_only: bool,
+    limit: usize,
+) -> Result<Vec<ChatSession>, String> {
+    let conn = open_local_cache_ro(path)?;
+    let mut out = Vec::new();
+    if let Some(p) = pid {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, unread, unread_count, muted, pinned, mentioned_me, has_draft, time, preview, is_active
+                 FROM cached_chats WHERE pid = ?1 ORDER BY sort_order ASC, updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![p], map_chat_row)
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, unread, unread_count, muted, pinned, mentioned_me, has_draft, time, preview, is_active
+                 FROM cached_chats ORDER BY updated_at DESC, sort_order ASC LIMIT 200",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], map_chat_row)
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+    }
+    if unread_only {
+        out.retain(|c| c.unread || c.unread_count.unwrap_or(0) > 0);
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
+fn local_cache_get_messages(
+    path: &Path,
+    pid: Option<i32>,
+    chat_name: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<ChatMessage>, String> {
+    let conn = open_local_cache_ro(path)?;
+    let mut rows_vec = Vec::new();
+    if let Some(p) = pid {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sender, sender_name, text, msg_type, time, is_voice, voice_transcribed, voice_duration_sec, quoted_text
+                 FROM cached_messages
+                 WHERE pid = ?1 AND chat_name = ?2
+                 ORDER BY id DESC
+                 LIMIT ?3 OFFSET ?4",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![p, chat_name, limit as i64, offset as i64],
+                map_msg_row,
+            )
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            rows_vec.push(r.map_err(|e| e.to_string())?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT sender, sender_name, text, msg_type, time, is_voice, voice_transcribed, voice_duration_sec, quoted_text
+                 FROM cached_messages
+                 WHERE chat_name = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![chat_name, limit as i64, offset as i64], map_msg_row)
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            rows_vec.push(r.map_err(|e| e.to_string())?);
+        }
+    }
+    rows_vec.reverse();
+    Ok(rows_vec)
+}
+
+fn local_cache_search_messages(
+    path: &Path,
+    pid: Option<i32>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = open_local_cache_ro(path)?;
+
+    // Try FTS5 prefix search first
+    let fts_terms: Vec<String> = trimmed
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+        .collect();
+    if !fts_terms.is_empty() {
+        let fts_query = fts_terms.join(" ");
+        let fts_res = if let Some(p) = pid {
+            conn.prepare(
+                "SELECT m.chat_name, m.sender, m.sender_name, m.text, m.time, m.msg_type
+                 FROM cached_messages_fts f
+                 JOIN cached_messages m ON m.id = f.rowid
+                 WHERE m.pid = ?1 AND cached_messages_fts MATCH ?2
+                 ORDER BY m.id DESC LIMIT ?3",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![p, fts_query, limit as i64], map_search_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+        } else {
+            conn.prepare(
+                "SELECT m.chat_name, m.sender, m.sender_name, m.text, m.time, m.msg_type
+                 FROM cached_messages_fts f
+                 JOIN cached_messages m ON m.id = f.rowid
+                 WHERE cached_messages_fts MATCH ?1
+                 ORDER BY m.id DESC LIMIT ?2",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![fts_query, limit as i64], map_search_row)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+        };
+        if let Ok(hits) = fts_res {
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+    }
+
+    // Fallback to escaped LIKE search
+    let escaped = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{}%", escaped);
+    let mut out = Vec::new();
+    if let Some(p) = pid {
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_name, sender, sender_name, text, time, msg_type
+                 FROM cached_messages
+                 WHERE pid = ?1 AND (text LIKE ?2 ESCAPE '\\' OR chat_name LIKE ?2 ESCAPE '\\')
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![p, pattern, limit as i64], map_search_row)
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_name, sender, sender_name, text, time, msg_type
+                 FROM cached_messages
+                 WHERE text LIKE ?1 ESCAPE '\\' OR chat_name LIKE ?1 ESCAPE '\\'
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], map_search_row)
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(out)
+}
+
+fn local_cache_stats(path: &Path) -> Result<Value, String> {
+    let conn = open_local_cache_ro(path)?;
+    let total_chats: i64 = conn
+        .query_row("SELECT COUNT(*) FROM cached_chats", [], |r| r.get(0))
+        .unwrap_or(0);
+    let total_messages: i64 = conn
+        .query_row("SELECT COUNT(*) FROM cached_messages", [], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(json!({
+        "mode": "local",
+        "db_path": path.to_string_lossy(),
+        "total_chats": total_chats,
+        "total_messages": total_messages,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_validates_tls_pin() {
+        let raw = "SHA256:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
+        let norm = normalize_tls_pin(raw).unwrap();
+        assert_eq!(norm.len(), 64);
+        assert_eq!(
+            norm,
+            "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+        );
+        assert!(normalize_tls_pin("not-valid-hex").is_err());
+        assert!(normalize_tls_pin("abcd").is_err());
+    }
+
+    #[test]
+    fn install_mcp_config_sets_0600_permissions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wechat-mcp-install-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let entry = json!({
+            "command": "/usr/local/bin/wechat-mcp",
+            "args": ["--relay", "https://127.0.0.1:8765", "--token", "secret"]
+        });
+        install_mcp_config(&tmp, &entry, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn local_sqlite_cache_reads_chats_and_messages() {
+        let tmp =
+            std::env::temp_dir().join(format!("wechat-mcp-local-cache-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cached_chats (
+                    pid INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    unread INTEGER NOT NULL DEFAULT 0,
+                    unread_count INTEGER,
+                    muted INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    mentioned_me INTEGER NOT NULL DEFAULT 0,
+                    has_draft INTEGER NOT NULL DEFAULT 0,
+                    time TEXT,
+                    preview TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (pid, name)
+                );
+                CREATE TABLE cached_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pid INTEGER NOT NULL,
+                    chat_name TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    sender_name TEXT,
+                    text TEXT NOT NULL,
+                    msg_type TEXT,
+                    time TEXT,
+                    is_voice INTEGER NOT NULL DEFAULT 0,
+                    voice_transcribed INTEGER NOT NULL DEFAULT 0,
+                    voice_duration_sec INTEGER,
+                    quoted_text TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO cached_chats VALUES (720, 'Emily', 1, 2, 0, 0, 0, 0, '12:30', 'Hi', 1, 0, '2026-01-01T00:00:00Z');
+                INSERT INTO cached_chats VALUES (720, 'Bob', 0, 0, 0, 0, 0, 0, '12:00', 'Old', 0, 1, '2026-01-01T00:00:00Z');
+                INSERT INTO cached_messages (pid, chat_name, dedup_key, sender, sender_name, text, msg_type, time, created_at)
+                VALUES (720, 'Emily', 'k1', 'OTHER', 'Emily', 'Hello from local cache', 'text', '12:30', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let all_chats = local_cache_list_chats(&tmp, Some(720), false, 50).unwrap();
+        assert_eq!(all_chats.len(), 2);
+        let unread_chats = local_cache_list_chats(&tmp, Some(720), true, 50).unwrap();
+        assert_eq!(unread_chats.len(), 1);
+        assert_eq!(unread_chats[0].name, "Emily");
+
+        let msgs = local_cache_get_messages(&tmp, Some(720), "Emily", 20, 0).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Hello from local cache");
+
+        let hits = local_cache_search_messages(&tmp, Some(720), "local cache", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chat_name, "Emily");
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

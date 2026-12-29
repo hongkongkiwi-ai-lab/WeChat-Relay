@@ -9,18 +9,21 @@ use integrations::{
     spawn_bonjour_advertiser,
 };
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, State,
+};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,23 +33,60 @@ use clap::Parser;
 use futures_util::stream;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing::{info, warn};
 use uuid::Uuid;
 use wechat_core::WeChatEngine;
 use wechat_protocol::{
-    ChatMessage, ChatSession, InvokeRequest, RelayEvent, SequencedEvent, ToolResponse, UnreadDelta,
-    WeChatCommand, WsClientMessage, WsServerMessage, RELAY_PROTOCOL_VERSION,
+    ChatMessage, ChatSession, InvokeRequest, RELAY_PROTOCOL_VERSION, RelayEvent, SequencedEvent,
+    ToolResponse, UnreadDelta, WeChatCommand, WsClientMessage, WsServerMessage,
 };
 
 use crate::cache::RelayCache;
-use crate::sync::{detect_network_ips, EventLog, IdempotencyCache, ReplayOutcome};
+use crate::sync::{EventLog, IdempotencyCache, ReplayOutcome, detect_network_ips};
 
 const DESKTOP_UI_HTML: &str = include_str!("../web/index.html");
-const UPLOAD_DIR: &str = "/tmp/wechat-relay-uploads";
 const MEDIA_DIR: &str = "/tmp/wechat-mcp-media";
+const MAX_UPLOAD_DIR_BYTES: u64 = 500 * 1024 * 1024;
+const MCP_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MCP_SESSION_MAX_ENTRIES: usize = 1000;
+const CACHE_MAX_MESSAGES_PER_CHAT: usize = 5000;
+
+fn default_upload_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("WeChatRelay")
+        .join("uploads")
+}
+
+fn ensure_upload_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+struct PeerAddr(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(PeerAddr(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+        ))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -72,7 +112,11 @@ struct Args {
     allowed_tools: Option<String>,
 
     /// Outbound webhook URL(s) for push notifications (ntfy.sh, Discord, Slack, or generic JSON; comma-separated or repeatable)
-    #[arg(long = "webhook-url", env = "WECHAT_RELAY_WEBHOOK_URLS", value_delimiter = ',')]
+    #[arg(
+        long = "webhook-url",
+        env = "WECHAT_RELAY_WEBHOOK_URLS",
+        value_delimiter = ','
+    )]
     webhook_urls: Vec<String>,
 
     /// Disable local Bonjour (_wechat-relay._tcp) mDNS advertisement
@@ -148,8 +192,55 @@ struct AppState {
     webhooks: WebhookDispatcher,
     metrics: Arc<RelayMetrics>,
     last_http_activity: AtomicU64,
-    mcp_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+    mcp_sessions: Arc<RwLock<HashMap<String, Instant>>>,
+    upload_dir: PathBuf,
     updater: updater::AutoUpdater,
+}
+
+impl AppState {
+    fn insert_mcp_session(&self, sid: String) {
+        let now = Instant::now();
+        let mut guard = self.mcp_sessions.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, ts| now.saturating_duration_since(*ts) <= MCP_SESSION_TTL);
+        while guard.len() >= MCP_SESSION_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(sid, now);
+    }
+
+    fn validate_mcp_session(&self, sid: &str) -> bool {
+        let now = Instant::now();
+        let expired = {
+            let guard = self.mcp_sessions.read().unwrap_or_else(|e| e.into_inner());
+            match guard.get(sid) {
+                Some(ts) => {
+                    if now.saturating_duration_since(*ts) <= MCP_SESSION_TTL {
+                        return true;
+                    }
+                    true
+                }
+                None => return false,
+            }
+        };
+        if expired {
+            let mut guard = self.mcp_sessions.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(sid);
+        }
+        false
+    }
+
+    fn remove_mcp_session(&self, sid: &str) {
+        let mut guard = self.mcp_sessions.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(sid);
+    }
 }
 
 #[derive(Deserialize)]
@@ -241,20 +332,47 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn extract_client_key(headers: &HeaderMap) -> String {
-    for hdr in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
-        if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
-            if let Some(first) = val
-                .split(',')
-                .next()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-            {
-                return first.to_string();
+fn extract_client_key(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    let allow_proxy_headers = peer.map(|p| p.ip().is_loopback()).unwrap_or(false);
+    if allow_proxy_headers {
+        for hdr in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+            if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+                if let Some(first) = val
+                    .split(',')
+                    .next()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    return first.to_string();
+                }
             }
         }
     }
-    "direct".to_string()
+    peer.map(|p| p.ip().to_string())
+        .unwrap_or_else(|| "direct".to_string())
+}
+
+fn is_local_cors_origin(origin: &HeaderValue) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    let rest = if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else if let Some(r) = s.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let host = match rest.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => rest,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
 /// Resolve the AuthScope (`Full` or `ReadOnly`) for a request.
@@ -278,22 +396,29 @@ fn resolve_auth_scope(
 
 fn check_auth_rate_limited(
     state: &AppState,
+    peer: Option<SocketAddr>,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<AuthScope, StatusCode> {
     if state.token.is_none() && state.readonly_token.is_none() {
         return Ok(AuthScope::Full);
     }
-    let client_key = extract_client_key(headers);
+    let client_key = extract_client_key(peer, headers);
     if state.auth_limiter.check_locked(&client_key).is_some() {
-        state.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
     if let Some(scope) = resolve_auth_scope(state, headers, query_token) {
         state.auth_limiter.record_success(&client_key);
         Ok(scope)
     } else {
-        state.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         if state.auth_limiter.record_failure(&client_key) {
             warn!(
                 "Auth rate limit triggered: temporarily locked out client '{}'",
@@ -304,7 +429,11 @@ fn check_auth_rate_limited(
     }
 }
 
-fn check_command_allowed(state: &AppState, scope: AuthScope, cmd: &WeChatCommand) -> Result<(), ToolResponse> {
+fn check_command_allowed(
+    state: &AppState,
+    scope: AuthScope,
+    cmd: &WeChatCommand,
+) -> Result<(), ToolResponse> {
     let tool_name = cmd.tool_name();
     if scope == AuthScope::ReadOnly && !cmd.is_read_only() {
         return Err(ToolResponse::err(
@@ -357,7 +486,9 @@ fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Optio
 }
 
 fn publish_event(state: &AppState, event: RelayEvent) -> SequencedEvent {
-    state.webhooks.dispatch_event(&event, &state.host_name, &state.metrics);
+    state
+        .webhooks
+        .dispatch_event(&event, &state.host_name, &state.metrics);
     let sequenced = state.event_log.record(event);
     let _ = state.events_tx.send(sequenced.clone());
     sequenced
@@ -383,11 +514,10 @@ async fn build_sync_snapshot(
     force_refresh: bool,
     replayed_from_gap: bool,
 ) -> RelayEvent {
-    let instances = tokio::task::spawn_blocking(|| {
-        wechat_core::vision::find_wechat_instances_enriched(None)
-    })
-    .await
-    .unwrap_or_default();
+    let instances =
+        tokio::task::spawn_blocking(|| wechat_core::vision::find_wechat_instances_enriched(None))
+            .await
+            .unwrap_or_default();
 
     let resolved_pid = pid.or_else(|| instances.first().map(|i| i.pid));
 
@@ -420,7 +550,12 @@ async fn build_sync_snapshot(
                 })
                 .await;
                 if let Ok(mresp) = mres {
-                    cache_response(&state.cache, "fetch_messages_by_chat", Some(target_pid), &mresp);
+                    cache_response(
+                        &state.cache,
+                        "fetch_messages_by_chat",
+                        Some(target_pid),
+                        &mresp,
+                    );
                 }
             }
         }
@@ -553,6 +688,8 @@ async fn main() {
         .parent()
         .map(|p| p.join("audit.jsonl"))
         .unwrap_or_else(|| PathBuf::from("/tmp/wechat-relay-audit.jsonl"));
+    let upload_dir = default_upload_dir();
+    let _ = ensure_upload_dir(&upload_dir);
     let audit = AuditLogger::open(audit_path);
     let webhooks = WebhookDispatcher::new(args.webhook_urls.clone());
     let metrics = Arc::new(RelayMetrics::default());
@@ -583,15 +720,18 @@ async fn main() {
         webhooks,
         metrics,
         last_http_activity: AtomicU64::new(0),
-        mcp_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        mcp_sessions: Arc::new(RwLock::new(HashMap::new())),
+        upload_dir: upload_dir.clone(),
         updater: updater.clone(),
     });
 
     updater.spawn_background_loop();
 
-    if !args.no_bonjour {
-        spawn_bonjour_advertiser(&bonjour_host, args.bind.port(), loaded_tls.is_some());
-    }
+    let _bonjour_child = if !args.no_bonjour {
+        spawn_bonjour_advertiser(&bonjour_host, args.bind.port(), loaded_tls.is_some())
+    } else {
+        None
+    };
 
     // Spawn periodic heartbeat broadcaster (keeps Cloudflare Tunnel / Tailscale / NAT alive)
     {
@@ -618,22 +758,31 @@ async fn main() {
         });
     }
 
-    // Spawn periodic TTL cleanup task for uploaded & exported media directories
-    if args.media_ttl_hours > 0 {
-        let ttl = Duration::from_secs(args.media_ttl_hours.saturating_mul(3600));
+    // Spawn periodic TTL cleanup task for uploaded & exported media directories + SQLite cache retention
+    {
+        let cleanup_state = state.clone();
+        let media_ttl_hours = args.media_ttl_hours;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
             loop {
                 ticker.tick().await;
-                let now = SystemTime::now();
-                for dir in [UPLOAD_DIR, MEDIA_DIR] {
-                    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
-                        while let Ok(Some(entry)) = rd.next_entry().await {
-                            if let Ok(meta) = entry.metadata().await {
-                                if meta.is_file() {
-                                    if let Ok(modified) = meta.modified() {
-                                        if now.duration_since(modified).unwrap_or_default() > ttl {
-                                            let _ = tokio::fs::remove_file(entry.path()).await;
+                let _ = cleanup_state
+                    .cache
+                    .prune_old_messages(CACHE_MAX_MESSAGES_PER_CHAT);
+                if media_ttl_hours > 0 {
+                    let ttl = Duration::from_secs(media_ttl_hours.saturating_mul(3600));
+                    let now = SystemTime::now();
+                    for dir in [cleanup_state.upload_dir.as_path(), Path::new(MEDIA_DIR)] {
+                        if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+                            while let Ok(Some(entry)) = rd.next_entry().await {
+                                if let Ok(meta) = entry.metadata().await {
+                                    if meta.is_file() {
+                                        if let Ok(modified) = meta.modified() {
+                                            if now.duration_since(modified).unwrap_or_default()
+                                                > ttl
+                                            {
+                                                let _ = tokio::fs::remove_file(entry.path()).await;
+                                            }
                                         }
                                     }
                                 }
@@ -658,6 +807,7 @@ async fn main() {
                 tick_count += 1;
                 if poll_state.events_tx.receiver_count() == 0
                     && !has_recent_http_activity(&poll_state, 30)
+                    && !poll_state.webhooks.is_enabled()
                 {
                     continue;
                 }
@@ -725,21 +875,18 @@ async fn main() {
                                     .get("deltas")
                                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                                     .unwrap_or_default();
-                                let total_unread = resp
-                                    .fields
-                                    .get("total_unread")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0) as u32;
+                                let total_unread =
+                                    resp.fields
+                                        .get("total_unread")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0) as u32;
                                 let active_chat = resp
                                     .fields
                                     .get("active_chat")
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string())
                                     .or_else(|| {
-                                        chats
-                                            .iter()
-                                            .find(|c| c.is_active)
-                                            .map(|c| c.name.clone())
+                                        chats.iter().find(|c| c.is_active).map(|c| c.name.clone())
                                     });
 
                                 let _ = poll_state.cache.upsert_chats(target_pid, &chats);
@@ -756,46 +903,38 @@ async fn main() {
                                 );
 
                                 // Active-chat live message diff push:
-                                // On unread deltas or every 3rd tick, capture the active chat's visible messages,
+                                // On unread deltas or every 3rd tick, passively snapshot the active chat's
+                                // visible messages (never triggering disruptive Cmd+F GUI searches),
                                 // persist to SQLite, and broadcast RelayEvent::NewMessages if any new bubbles appeared.
                                 if let Some(active_name) = active_chat {
-                                    if has_updates || tick_count % 3 == 0 {
+                                    if !active_name.trim().is_empty()
+                                        && (has_updates || tick_count % 3 == 0)
+                                    {
                                         let eng_msg = poll_state.engine.clone();
                                         let chat_for_fetch = active_name.clone();
                                         let msg_res = tokio::task::spawn_blocking(move || {
-                                            eng_msg.execute(WeChatCommand::FetchMessagesByChat {
-                                                chat_name: chat_for_fetch,
-                                                limit: 20,
-                                                offset: 0,
-                                                expand_forwarded: false,
-                                                transcribe_voice: false,
-                                                pid: Some(target_pid),
-                                            })
+                                            eng_msg.snapshot_active_chat_messages(
+                                                Some(chat_for_fetch.as_str()),
+                                                20,
+                                                Some(target_pid),
+                                            )
                                         })
                                         .await;
-                                        if let Ok(mresp) = msg_res {
-                                            if mresp.ok {
-                                                let fetched: Vec<ChatMessage> = mresp
-                                                    .fields
-                                                    .get("messages")
-                                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                                    .unwrap_or_default();
-                                                if let Ok(newly_added) = poll_state.cache.upsert_messages(
-                                                    target_pid,
-                                                    &active_name,
-                                                    &fetched,
-                                                ) {
-                                                    if !newly_added.is_empty() {
-                                                        publish_event(
-                                                            &poll_state,
-                                                            RelayEvent::NewMessages {
-                                                                pid: Some(target_pid),
-                                                                chat_name: active_name,
-                                                                messages: newly_added,
-                                                                timestamp: Utc::now(),
-                                                            },
-                                                        );
-                                                    }
+                                        if let Ok(Ok(Some((opened_chat, fetched)))) = msg_res {
+                                            if let Ok(newly_added) = poll_state
+                                                .cache
+                                                .upsert_messages(target_pid, &opened_chat, &fetched)
+                                            {
+                                                if !newly_added.is_empty() {
+                                                    publish_event(
+                                                        &poll_state,
+                                                        RelayEvent::NewMessages {
+                                                            pid: Some(target_pid),
+                                                            chat_name: opened_chat,
+                                                            messages: newly_added,
+                                                            timestamp: Utc::now(),
+                                                        },
+                                                    );
                                                 }
                                             }
                                         }
@@ -809,15 +948,30 @@ async fn main() {
         });
     }
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .expose_headers([
-            HeaderName::from_static("mcp-session-id"),
-            HeaderName::from_static("x-relay-protocol-version"),
-        ]);
+    let auth_configured = args.token.is_some() || args.readonly_token.is_some();
+    let cors = if auth_configured {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .expose_headers([
+                HeaderName::from_static("mcp-session-id"),
+                HeaderName::from_static("x-relay-protocol-version"),
+            ])
+    } else {
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(|origin, _| {
+                is_local_cors_origin(origin)
+            }))
+            .allow_methods(Any)
+            .allow_headers(Any)
+            .expose_headers([
+                HeaderName::from_static("mcp-session-id"),
+                HeaderName::from_static("x-relay-protocol-version"),
+            ])
+    };
 
+    let metrics_for_mw = state.metrics.clone();
     let app = Router::new()
         .route("/", get(serve_desktop_ui))
         .route("/manifest.webmanifest", get(serve_pwa_manifest))
@@ -837,7 +991,10 @@ async fn main() {
         .route("/api/v1/cache/search", get(cache_search_handler))
         .route("/api/v1/cache/stats", get(cache_stats_handler))
         .route("/api/v1/invoke", post(invoke_handler))
-        .route("/api/v1/media/upload", post(media_upload_handler))
+        .route(
+            "/api/v1/media/upload",
+            post(media_upload_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/v1/media/file", get(media_file_handler))
         .route("/api/v1/media/{id}", get(media_by_id_handler))
         .route("/api/v1/avatars", get(avatar_handler))
@@ -848,39 +1005,47 @@ async fn main() {
                 .delete(mcp_delete_handler),
         )
         .route("/ws", get(ws_handler))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(cors)
         .with_state(state);
 
     let tls_enabled_flag = loaded_tls.is_some();
     let app = app.layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-            let mut resp = next.run(req).await;
-            let hdrs = resp.headers_mut();
-            hdrs.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            hdrs.insert(
-                HeaderName::from_static("x-frame-options"),
-                HeaderValue::from_static("DENY"),
-            );
-            hdrs.insert(
-                HeaderName::from_static("referrer-policy"),
-                HeaderValue::from_static("no-referrer"),
-            );
-            if tls_enabled_flag {
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let m = metrics_for_mw.clone();
+            async move {
+                m.http_requests_total.fetch_add(1, Ordering::Relaxed);
+                let mut resp = next.run(req).await;
+                let hdrs = resp.headers_mut();
                 hdrs.insert(
-                    header::STRICT_TRANSPORT_SECURITY,
-                    HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
                 );
+                hdrs.insert(
+                    HeaderName::from_static("x-frame-options"),
+                    HeaderValue::from_static("DENY"),
+                );
+                hdrs.insert(
+                    HeaderName::from_static("referrer-policy"),
+                    HeaderValue::from_static("no-referrer"),
+                );
+                if tls_enabled_flag {
+                    hdrs.insert(
+                        header::STRICT_TRANSPORT_SECURITY,
+                        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+                    );
+                }
+                resp
             }
-            resp
         },
     ));
 
     let port = args.bind.port();
-    let scheme = if loaded_tls.is_some() { "https" } else { "http" };
+    let scheme = if loaded_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     info!(
         "wechat-relay v{} (protocol v{}) listening on {}://{} (heartbeat: {}s, tls: {})",
         env!("CARGO_PKG_VERSION"),
@@ -893,17 +1058,27 @@ async fn main() {
     if let Some(ref t) = loaded_tls {
         info!(
             "  TLS 1.3 ENABLED ({}, cert: {})",
-            if t.self_signed { "self-signed" } else { "custom CA" },
+            if t.self_signed {
+                "self-signed"
+            } else {
+                "custom CA"
+            },
             t.cert_path.display()
         );
         info!("  TLS SHA-256 Fingerprint: {}", t.fingerprint_sha256);
     }
     if !args.bind.ip().is_loopback() {
         if let Some(ip) = lan_ip {
-            info!("  LAN URL:       {}://{}:{} (Web UI / WS / MCP)", scheme, ip, port);
+            info!(
+                "  LAN URL:       {}://{}:{} (Web UI / WS / MCP)",
+                scheme, ip, port
+            );
         }
         if let Some(ts) = tailscale_ip {
-            info!("  Tailscale URL: {}://{}:{} (MagicDNS / Tailnet)", scheme, ts, port);
+            info!(
+                "  Tailscale URL: {}://{}:{} (MagicDNS / Tailnet)",
+                scheme, ts, port
+            );
         }
     }
     if let Some(ref pub_url) = args.public_url {
@@ -911,26 +1086,34 @@ async fn main() {
     } else {
         info!(
             "  Cloudflare Tunnel: cloudflared tunnel --url {}://127.0.0.1:{}",
-            scheme,
-            port
+            scheme, port
         );
     }
     if args.token.is_some() {
-        info!("Bearer / X-Relay-Token authentication is ENABLED (brute-force rate limiting active)");
+        info!(
+            "Bearer / X-Relay-Token authentication is ENABLED (brute-force rate limiting active)"
+        );
     } else if !args.bind.ip().is_loopback() {
-        warn!("Listening on non-loopback address WITHOUT --token! Set --token for LAN/Tailscale/Cloudflare Tunnel.");
+        warn!(
+            "Listening on non-loopback address WITHOUT --token! Set --token for LAN/Tailscale/Cloudflare Tunnel."
+        );
     }
 
     if let Some(t) = loaded_tls {
         axum_server::bind_rustls(args.bind, t.config)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .expect("TLS relay server error");
     } else {
         let listener = tokio::net::TcpListener::bind(args.bind)
             .await
             .expect("Failed to bind relay address");
-        axum::serve(listener, app).await.expect("Relay server error");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("Relay server error");
     }
 }
 
@@ -980,7 +1163,10 @@ self.addEventListener('fetch', (e) => {
 "#;
     (
         [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
             (header::CACHE_CONTROL, "no-cache"),
         ],
         sw,
@@ -989,10 +1175,11 @@ self.addEventListener('fetch', (e) => {
 
 async fn metrics_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (code, "Unauthorized").into_response();
     }
     let stats = state.cache.stats().ok();
@@ -1006,7 +1193,10 @@ async fn metrics_handler(
         cached_messages,
     );
     (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         body,
     )
         .into_response()
@@ -1014,10 +1204,11 @@ async fn metrics_handler(
 
 async fn audit_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (code, "Unauthorized").into_response();
     }
     let entries = state.audit.tail(200);
@@ -1031,15 +1222,29 @@ async fn audit_handler(
         .into_response()
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn health_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> impl IntoResponse {
     let upd = state.updater.snapshot();
+    let auth_required = state.token.is_some() || state.readonly_token.is_some();
+    let is_authed =
+        !auth_required || resolve_auth_scope(&state, &headers, q.token.as_deref()).is_some();
+    let tls_fp = if is_authed {
+        state.tls_fingerprint_sha256.clone()
+    } else {
+        None
+    };
+    let pub_url = if is_authed {
+        state.public_url.clone()
+    } else {
+        None
+    };
     (
         [
             (header::CACHE_CONTROL, "no-store"),
-            (
-                HeaderName::from_static("x-relay-protocol-version"),
-                "2",
-            ),
+            (HeaderName::from_static("x-relay-protocol-version"), "2"),
         ],
         Json(serde_json::json!({
             "ok": true,
@@ -1051,10 +1256,10 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "latest_seq": state.event_log.latest_seq(),
             "heartbeat_secs": state.heartbeat_secs,
             "uptime_secs": state.started_at.elapsed().as_secs(),
-            "auth_required": state.token.is_some(),
+            "auth_required": auth_required,
             "tls_enabled": state.tls_enabled,
-            "tls_fingerprint_sha256": state.tls_fingerprint_sha256,
-            "public_url": state.public_url,
+            "tls_fingerprint_sha256": tls_fp,
+            "public_url": pub_url,
             "auto_update": upd.auto_update_enabled,
             "latest_version": upd.latest_version,
             "update_available": upd.update_available,
@@ -1065,14 +1270,12 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
 
 async fn update_status_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "Unauthorized" })),
-        );
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        return (code, Json(json!({ "ok": false, "error": "Unauthorized" })));
     }
     (
         StatusCode::OK,
@@ -1085,14 +1288,21 @@ async fn update_status_handler(
 
 async fn update_check_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<UpdateCheckQuery>,
 ) -> impl IntoResponse {
-    if resolve_auth_scope(&state, &headers, q.token.as_deref()) != Some(AuthScope::Full) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "Full-access token required" })),
-        );
+    match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(AuthScope::Full) => {}
+        Ok(AuthScope::ReadOnly) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Full-access token required" })),
+            );
+        }
+        Err(code) => {
+            return (code, Json(json!({ "ok": false, "error": "Unauthorized" })));
+        }
     }
     let apply = q.apply.unwrap_or(false);
     let force = q.force.unwrap_or(false);
@@ -1148,13 +1358,17 @@ async fn update_check_handler(
 
 async fn sync_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<SyncQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     touch_http_activity(&state);
@@ -1199,54 +1413,64 @@ async fn sync_handler(
 
 async fn status_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<PidTokenQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     let eng = state.engine.clone();
     let pid = q.pid;
-    let resp = tokio::task::spawn_blocking(move || {
-        eng.execute(WeChatCommand::WechatStatus { pid })
-    })
-    .await
-    .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
+    let resp =
+        tokio::task::spawn_blocking(move || eng.execute(WeChatCommand::WechatStatus { pid }))
+            .await
+            .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
     (StatusCode::OK, Json(resp))
 }
 
 async fn instances_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     let eng = state.engine.clone();
-    let resp = tokio::task::spawn_blocking(move || {
-        eng.execute(WeChatCommand::ListWechatInstances {})
-    })
-    .await
-    .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
+    let resp =
+        tokio::task::spawn_blocking(move || eng.execute(WeChatCommand::ListWechatInstances {}))
+            .await
+            .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
     (StatusCode::OK, Json(resp))
 }
 
 async fn chats_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<ChatsQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     let eng = state.engine.clone();
@@ -1264,13 +1488,17 @@ async fn chats_handler(
 
 async fn messages_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<MessagesQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     let eng = state.engine.clone();
@@ -1327,11 +1555,12 @@ fn cache_response(cache: &RelayCache, tool: &str, requested_pid: Option<i32>, re
 
 async fn avatar_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<AvatarQuery>,
 ) -> Response {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
     }
     let trimmed = q.name.trim();
     if trimmed.is_empty() {
@@ -1354,13 +1583,17 @@ async fn avatar_handler(
 
 async fn cache_chats_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<PidTokenQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     match state.cache.get_chats(q.pid) {
@@ -1382,13 +1615,17 @@ async fn cache_chats_handler(
 
 async fn cache_messages_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<MessagesQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     let limit = q.limit.unwrap_or(50);
@@ -1413,13 +1650,17 @@ async fn cache_messages_handler(
 
 async fn cache_search_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<CacheSearchQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     let limit = q.limit.unwrap_or(50);
@@ -1443,13 +1684,17 @@ async fn cache_search_handler(
 
 async fn cache_stats_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
+            code,
+            Json(ToolResponse::err(
+                "unauthorized",
+                "Invalid or missing bearer token.",
+            )),
         );
     }
     match state.cache.stats() {
@@ -1466,12 +1711,12 @@ async fn cache_stats_handler(
 
 async fn invoke_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(req): Json<InvokeRequest>,
 ) -> impl IntoResponse {
-    state.metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
-    let scope = match check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         Ok(s) => s,
         Err(code) => {
             return (
@@ -1483,7 +1728,7 @@ async fn invoke_handler(
             );
         }
     };
-    let client_key = extract_client_key(&headers);
+    let client_key = extract_client_key(peer.0, &headers);
     if let Err(denied) = check_command_allowed(&state, scope, &req.command) {
         state.audit.record(&AuditEntry {
             timestamp: Utc::now(),
@@ -1499,9 +1744,7 @@ async fn invoke_handler(
     }
     touch_http_activity(&state);
 
-    let request_id = req
-        .request_id
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let request_id = req.request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let idempotency_key = req.idempotency_key.or_else(|| {
         headers
             .get("idempotency-key")
@@ -1509,7 +1752,15 @@ async fn invoke_handler(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     });
-    let resp = execute_and_broadcast(&state, request_id, idempotency_key, req.command, scope, client_key).await;
+    let resp = execute_and_broadcast(
+        &state,
+        request_id,
+        idempotency_key,
+        req.command,
+        scope,
+        client_key,
+    )
+    .await;
     (StatusCode::OK, Json(resp))
 }
 
@@ -1521,7 +1772,10 @@ async fn execute_and_broadcast(
     scope: AuthScope,
     client_key: String,
 ) -> ToolResponse {
-    state.metrics.tool_invocations_total.fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .tool_invocations_total
+        .fetch_add(1, Ordering::Relaxed);
     if let Some(ref key) = idempotency_key {
         if let Some(cached) = state.idempotency.get(key) {
             return cached;
@@ -1546,7 +1800,10 @@ async fn execute_and_broadcast(
         .await
         .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
     if !resp.ok {
-        state.metrics.tool_errors_total.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .tool_errors_total
+            .fetch_add(1, Ordering::Relaxed);
     }
     state.audit.record(&AuditEntry {
         timestamp: Utc::now(),
@@ -1606,19 +1863,28 @@ async fn execute_and_broadcast(
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<WsConnectQuery>,
 ) -> impl IntoResponse {
-    let scope = match check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         Ok(s) => s,
         Err(code) => return code.into_response(),
     };
-    let client_key = extract_client_key(&headers);
+    let client_key = extract_client_key(peer.0, &headers);
     let initial_pid = q.pid;
     let initial_chat = q.active_chat;
     let initial_last_seq = q.last_seq;
     ws.on_upgrade(move |socket| {
-        handle_ws_client(socket, state, initial_pid, initial_chat, initial_last_seq, scope, client_key)
+        handle_ws_client(
+            socket,
+            state,
+            initial_pid,
+            initial_chat,
+            initial_last_seq,
+            scope,
+            client_key,
+        )
     })
 }
 
@@ -1649,7 +1915,8 @@ async fn send_replay_or_snapshot(
         }
     }
 
-    let snapshot = build_sync_snapshot(state, pid, active_chat, force_refresh, since_seq.is_some()).await;
+    let snapshot =
+        build_sync_snapshot(state, pid, active_chat, force_refresh, since_seq.is_some()).await;
     let latest_seq = state.event_log.latest_seq();
     let _ = reply_tx
         .send(WsServerMessage::Event {
@@ -1674,11 +1941,10 @@ async fn handle_ws_client(
     let subscribed_chat = Arc::new(std::sync::Mutex::new(initial_chat.clone()));
 
     // Send initial Connected event with enriched instances + v2 protocol metadata
-    let instances = tokio::task::spawn_blocking(|| {
-        wechat_core::vision::find_wechat_instances_enriched(None)
-    })
-    .await
-    .unwrap_or_default();
+    let instances =
+        tokio::task::spawn_blocking(|| wechat_core::vision::find_wechat_instances_enriched(None))
+            .await
+            .unwrap_or_default();
 
     let latest_seq = state.event_log.latest_seq();
     let welcome = WsServerMessage::Event {
@@ -1874,7 +2140,8 @@ async fn handle_ws_client(
                     idempotency_key,
                     mut command,
                 }) => {
-                    if let Some(sub_pid) = *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner()) {
+                    if let Some(sub_pid) = *subscribed_pid.lock().unwrap_or_else(|e| e.into_inner())
+                    {
                         command.set_default_pid(sub_pid);
                     }
                     let st = state.clone();
@@ -1970,44 +2237,169 @@ fn guess_content_type(path: &Path) -> &'static str {
     }
 }
 
+fn validate_upload_extension_and_mime(filename: &str, headers: &HeaderMap) -> Result<(), String> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed_ext = matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "heic"
+            | "m4a"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "aac"
+            | "flac"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "pdf"
+            | "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "bin"
+    );
+    if !allowed_ext {
+        return Err(format!(
+            "Unsupported or disallowed file extension '.{}'",
+            ext
+        ));
+    }
+    if let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            mime.as_str(),
+            "text/html"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+                | "application/javascript"
+                | "text/javascript"
+                | "application/x-sh"
+                | "application/x-executable"
+        ) {
+            return Err(format!("Disallowed upload Content-Type '{}'", mime));
+        }
+    }
+    Ok(())
+}
+
+fn enforce_upload_quota(upload_dir: &Path, incoming_bytes: u64, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(upload_dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                entries.push((entry.path(), len, mtime));
+            }
+        }
+    }
+    if total.saturating_add(incoming_bytes) <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in entries {
+        if total.saturating_add(incoming_bytes) <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 async fn media_upload_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<MediaUploadQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let scope = match check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         Ok(s) => s,
         Err(code) => {
             return (
                 code,
-                Json(json!({"ok": false, "error_code": "unauthorized", "error": "Invalid or missing bearer token."})),
+                Json(
+                    json!({"ok": false, "error_code": "unauthorized", "error": "Invalid or missing bearer token."}),
+                ),
             );
         }
     };
     if scope == AuthScope::ReadOnly {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"ok": false, "error_code": "forbidden_readonly", "error": "Media upload requires a full-access token."})),
+            Json(
+                json!({"ok": false, "error_code": "forbidden_readonly", "error": "Media upload requires a full-access token."}),
+            ),
         );
     }
     if body.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error_code": "empty_body", "error": "Upload body is empty."})),
+            Json(
+                json!({"ok": false, "error_code": "empty_body", "error": "Upload body is empty."}),
+            ),
         );
     }
-    if let Err(e) = std::fs::create_dir_all(UPLOAD_DIR) {
+
+    let safe_name = sanitize_filename(q.filename.as_deref().unwrap_or("upload.bin"));
+    if let Err(msg) = validate_upload_extension_and_mime(&safe_name, &headers) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error_code": "invalid_file_type", "error": msg})),
+        );
+    }
+
+    if let Err(e) = ensure_upload_dir(&state.upload_dir) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error_code": "io_error", "error": e.to_string()})),
         );
     }
 
+    let quota_dir = state.upload_dir.clone();
+    let incoming_len = body.len() as u64;
+    let _ = tokio::task::spawn_blocking(move || {
+        enforce_upload_quota(&quota_dir, incoming_len, MAX_UPLOAD_DIR_BYTES);
+    })
+    .await;
+
     let id = Uuid::new_v4().to_string();
-    let safe_name = sanitize_filename(q.filename.as_deref().unwrap_or("upload.bin"));
     let stored_name = format!("{}_{}", id, safe_name);
-    let dest = PathBuf::from(UPLOAD_DIR).join(&stored_name);
+    let dest = state.upload_dir.join(&stored_name);
 
     if let Err(e) = tokio::fs::write(&dest, &body).await {
         return (
@@ -2031,20 +2423,21 @@ async fn media_upload_handler(
 
 async fn media_by_id_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
     }
     let safe = sanitize_filename(&id);
-    let candidate = PathBuf::from(UPLOAD_DIR).join(&safe);
+    let candidate = state.upload_dir.join(&safe);
     let canon = match tokio::fs::canonicalize(&candidate).await {
         Ok(p) => p,
         Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
     };
-    let root = match tokio::fs::canonicalize(UPLOAD_DIR).await {
+    let root = match tokio::fs::canonicalize(&state.upload_dir).await {
         Ok(r) => r,
         Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
     };
@@ -2056,25 +2449,30 @@ async fn media_by_id_handler(
 
 async fn media_file_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<MediaFileQuery>,
 ) -> Response {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
     }
     let requested = PathBuf::from(&q.path);
     let canon = match tokio::fs::canonicalize(&requested).await {
         Ok(p) => p,
         Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
     };
-    let allowed_roots = [PathBuf::from(UPLOAD_DIR), PathBuf::from(MEDIA_DIR)];
+    let allowed_roots = [state.upload_dir.clone(), PathBuf::from(MEDIA_DIR)];
     let is_allowed = allowed_roots.iter().any(|root| {
         std::fs::canonicalize(root)
             .map(|r| canon.starts_with(r))
             .unwrap_or(false)
     });
     if !is_allowed {
-        return (StatusCode::FORBIDDEN, "Path outside allowed media directories").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            "Path outside allowed media directories",
+        )
+            .into_response();
     }
     serve_local_file(&canon).await
 }
@@ -2102,7 +2500,9 @@ async fn serve_local_file(path: &Path) -> Response {
 
 async fn handle_mcp_single_request(
     state: &Arc<AppState>,
+    peer: Option<SocketAddr>,
     headers: &HeaderMap,
+    scope: AuthScope,
     req: &Value,
 ) -> (Option<Value>, Option<String>) {
     // JSON-RPC notifications (e.g. notifications/initialized) omit `id` and expect no response body
@@ -2116,11 +2516,7 @@ async fn handle_mcp_single_request(
     let resp = match method {
         "initialize" => {
             let sid = Uuid::new_v4().to_string();
-            state
-                .mcp_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(sid.clone());
+            state.insert_mcp_session(sid.clone());
             new_session_id = Some(sid);
             let requested_ver = params.get("protocolVersion").and_then(|v| v.as_str());
             let negotiated = wechat_protocol::negotiate_mcp_protocol_version(requested_ver);
@@ -2191,7 +2587,10 @@ async fn handle_mcp_single_request(
         }),
         "prompts/get" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match wechat_protocol::render_mcp_prompt(name, &args) {
                 Some(rendered) => json!({
                     "jsonrpc": "2.0",
@@ -2207,7 +2606,10 @@ async fn handle_mcp_single_request(
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             touch_http_activity(state);
 
             // Instant zero-GUI SQLite cache tools
@@ -2228,10 +2630,14 @@ async fn handle_mcp_single_request(
                             .and_then(|v| v.to_str().ok())
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty());
-                        let scope = resolve_auth_scope(state, headers, None).unwrap_or(AuthScope::Full);
-                        let client_key = extract_client_key(headers);
+                        let client_key = extract_client_key(peer, headers);
                         let tool_resp = match check_command_allowed(state, scope, &cmd) {
-                            Ok(()) => execute_and_broadcast(state, req_id, idem_key, cmd, scope, client_key).await,
+                            Ok(()) => {
+                                execute_and_broadcast(
+                                    state, req_id, idem_key, cmd, scope, client_key,
+                                )
+                                .await
+                            }
                             Err(denied) => denied,
                         };
                         let result_val = wechat_protocol::build_mcp_tool_result(&tool_resp);
@@ -2266,7 +2672,10 @@ fn execute_cache_mcp_tool(
 ) -> Option<ToolResponse> {
     match tool_name {
         "list_cached_chats" => {
-            let pid = arguments.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let pid = arguments
+                .get("pid")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32);
             let unread_only = arguments
                 .get("unread_only")
                 .and_then(|v| v.as_bool())
@@ -2297,10 +2706,13 @@ fn execute_cache_mcp_tool(
                     return Some(ToolResponse::err(
                         "invalid_arguments",
                         "Missing required 'chat_name' string",
-                    ))
+                    ));
                 }
             };
-            let pid = arguments.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let pid = arguments
+                .get("pid")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32);
             let limit = arguments
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -2326,10 +2738,13 @@ fn execute_cache_mcp_tool(
                     return Some(ToolResponse::err(
                         "invalid_arguments",
                         "Missing required 'query' string",
-                    ))
+                    ));
                 }
             };
-            let pid = arguments.get("pid").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let pid = arguments
+                .get("pid")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32);
             let limit = arguments
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -2405,24 +2820,28 @@ async fn read_mcp_resource(state: &Arc<AppState>, uri: &str) -> Result<String, S
 
 async fn mcp_http_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
-        return (
-            code,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": payload.get("id").cloned().unwrap_or(Value::Null),
-                "error": {
-                    "code": if code == StatusCode::TOO_MANY_REQUESTS { -32003 } else { -32001 },
-                    "message": if code == StatusCode::TOO_MANY_REQUESTS { "Too many failed auth attempts; try again later" } else { "Unauthorized" }
-                }
-            })),
-        )
-            .into_response();
-    }
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {
+                        "code": if code == StatusCode::TOO_MANY_REQUESTS { -32003 } else { -32001 },
+                        "message": if code == StatusCode::TOO_MANY_REQUESTS { "Too many failed auth attempts; try again later" } else { "Unauthorized" }
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
 
     // Validate existing Mcp-Session-Id if present and not an initialize request
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
@@ -2431,23 +2850,16 @@ async fn mcp_http_handler(
             .and_then(|v| v.as_str())
             .map(|m| m == "initialize")
             .unwrap_or(false);
-        if !is_init {
-            let valid = state
-                .mcp_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(sid);
-            if !valid {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": payload.get("id").cloned().unwrap_or(Value::Null),
-                        "error": { "code": -32004, "message": "Unknown or expired MCP session; call initialize again." }
-                    })),
-                )
-                    .into_response();
-            }
+        if !is_init && !state.validate_mcp_session(sid) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                    "error": { "code": -32004, "message": "Unknown or expired MCP session; call initialize again." }
+                })),
+            )
+                .into_response();
         }
     }
 
@@ -2456,7 +2868,8 @@ async fn mcp_http_handler(
         let mut responses = Vec::new();
         let mut init_sid = None;
         for item in arr {
-            let (resp_opt, sid) = handle_mcp_single_request(&state, &headers, item).await;
+            let (resp_opt, sid) =
+                handle_mcp_single_request(&state, peer.0, &headers, scope, item).await;
             if sid.is_some() {
                 init_sid = sid;
             }
@@ -2470,7 +2883,7 @@ async fn mcp_http_handler(
             (Some(Value::Array(responses)), init_sid)
         }
     } else {
-        handle_mcp_single_request(&state, &headers, &payload).await
+        handle_mcp_single_request(&state, peer.0, &headers, scope, &payload).await
     };
 
     let mut response = match body_opt {
@@ -2496,19 +2909,15 @@ async fn mcp_http_handler(
 
 async fn mcp_sse_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (code, "Unauthorized").into_response();
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        let valid = state
-            .mcp_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(sid);
-        if !valid {
+        if !state.validate_mcp_session(sid) {
             return (StatusCode::NOT_FOUND, "Unknown MCP session").into_response();
         }
     }
@@ -2582,18 +2991,193 @@ async fn mcp_sse_handler(
 
 async fn mcp_delete_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        state
-            .mcp_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sid);
+        state.remove_mcp_session(sid);
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_state(token: Option<&str>, readonly_token: Option<&str>) -> Arc<AppState> {
+        let tmp_dir = std::env::temp_dir().join(format!("wechat-relay-test-{}", Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let cache = RelayCache::open(tmp_dir.join("cache.db")).unwrap();
+        let (events_tx, _) = broadcast::channel::<SequencedEvent>(16);
+        let updater = updater::AutoUpdater::new(updater::UpdateConfig {
+            enabled: false,
+            interval_mins: 60,
+            repo: updater::DEFAULT_UPDATE_REPO.to_string(),
+        });
+        Arc::new(AppState {
+            engine: Arc::new(WeChatEngine::new()),
+            cache,
+            event_log: EventLog::default(),
+            idempotency: IdempotencyCache::default(),
+            events_tx,
+            token: token.map(|s| s.to_string()),
+            readonly_token: readonly_token.map(|s| s.to_string()),
+            allowed_tools: None,
+            host_name: "test-host".to_string(),
+            started_at: Instant::now(),
+            heartbeat_secs: 25,
+            public_url: Some("https://relay.example.com".to_string()),
+            tls_enabled: true,
+            tls_fingerprint_sha256: Some("aa:bb:cc".to_string()),
+            auth_limiter: tls::AuthRateLimiter::new(
+                2,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            ),
+            audit: AuditLogger::open(tmp_dir.join("audit.jsonl")),
+            webhooks: WebhookDispatcher::new(vec![]),
+            metrics: Arc::new(RelayMetrics::default()),
+            last_http_activity: AtomicU64::new(0),
+            mcp_sessions: Arc::new(RwLock::new(HashMap::new())),
+            upload_dir: tmp_dir.join("uploads"),
+            updater,
+        })
+    }
+
+    #[tokio::test]
+    async fn mcp_query_readonly_token_cannot_escalate_to_full() {
+        let state = build_test_state(Some("full-secret"), Some("ro-secret"));
+        let headers = HeaderMap::new();
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "reply_to_messages_by_chat",
+                "arguments": {
+                    "chat_name": "Emily",
+                    "messages": ["should be blocked"]
+                }
+            }
+        });
+        let resp = mcp_http_handler(
+            State(state),
+            PeerAddr(Some("127.0.0.1:12345".parse().unwrap())),
+            headers,
+            Query(TokenQuery {
+                token: Some("ro-secret".to_string()),
+            }),
+            Json(payload),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["result"]["isError"], Value::Bool(true));
+        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("forbidden_readonly"), "got: {}", text);
+    }
+
+    #[tokio::test]
+    async fn health_hides_sensitive_fields_when_unauthenticated() {
+        let state = build_test_state(None, Some("ro-only"));
+        let resp = health_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery { token: None }),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["auth_required"], Value::Bool(true));
+        assert!(v["tls_fingerprint_sha256"].is_null());
+        assert!(v["public_url"].is_null());
+
+        let authed = health_handler(
+            State(state),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some("ro-only".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        let bytes2 = axum::body::to_bytes(authed.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(v2["tls_fingerprint_sha256"], json!("aa:bb:cc"));
+        assert_eq!(v2["public_url"], json!("https://relay.example.com"));
+    }
+
+    #[test]
+    fn extract_client_key_blocks_remote_spoofing() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        let remote: SocketAddr = "203.0.113.9:5555".parse().unwrap();
+        assert_eq!(extract_client_key(Some(remote), &headers), "203.0.113.9");
+        let loopback: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        assert_eq!(extract_client_key(Some(loopback), &headers), "1.2.3.4");
+    }
+
+    #[test]
+    fn local_cors_origin_allows_localhost_only() {
+        assert!(is_local_cors_origin(&HeaderValue::from_static(
+            "http://127.0.0.1:8765"
+        )));
+        assert!(is_local_cors_origin(&HeaderValue::from_static(
+            "https://localhost:3000"
+        )));
+        assert!(is_local_cors_origin(&HeaderValue::from_static(
+            "http://localhost"
+        )));
+        assert!(!is_local_cors_origin(&HeaderValue::from_static(
+            "https://evil.example.com"
+        )));
+        assert!(!is_local_cors_origin(&HeaderValue::from_static(
+            "http://localhost.evil.com"
+        )));
+    }
+
+    #[test]
+    fn mcp_sessions_bounded_to_max_entries() {
+        let state = build_test_state(None, None);
+        for i in 0..(MCP_SESSION_MAX_ENTRIES + 25) {
+            state.insert_mcp_session(format!("sid-{}", i));
+        }
+        let len = state.mcp_sessions.read().unwrap().len();
+        assert!(len <= MCP_SESSION_MAX_ENTRIES);
+        assert!(state.validate_mcp_session(&format!("sid-{}", MCP_SESSION_MAX_ENTRIES + 24)));
+    }
+
+    #[test]
+    fn upload_validation_and_quota_work() {
+        let headers = HeaderMap::new();
+        assert!(validate_upload_extension_and_mime("photo.png", &headers).is_ok());
+        assert!(validate_upload_extension_and_mime("payload.html", &headers).is_err());
+        assert!(validate_upload_extension_and_mime("evil.sh", &headers).is_err());
+
+        let mut bad_ct = HeaderMap::new();
+        bad_ct.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        assert!(validate_upload_extension_and_mime("note.txt", &bad_ct).is_err());
+
+        let dir = std::env::temp_dir().join(format!("wechat-quota-test-{}", Uuid::new_v4()));
+        ensure_upload_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(dir.join("b.bin"), vec![2u8; 60]).unwrap();
+        enforce_upload_quota(&dir, 30, 100);
+        assert!(!dir.join("a.bin").exists());
+        assert!(dir.join("b.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

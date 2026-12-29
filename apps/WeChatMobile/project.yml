@@ -33,6 +33,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: "Record voice messages to send through your remote relay."
         NSPhotoLibraryUsageDescription: "Select photos and videos to send through your remote relay."
+        NSCameraUsageDescription: "Scan pairing QR codes to connect to your WeChat Relay."
+        NSFaceIDUsageDescription: "Unlock WeChat Relay with Face ID."
         NSLocalNetworkUsageDescription: "Discover local WeChat Relay servers on your LAN via Bonjour."
         NSBonjourServices:
           - _wechat-relay._tcp

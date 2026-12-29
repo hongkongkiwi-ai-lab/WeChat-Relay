@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -18,6 +19,8 @@ pub struct UpdateStatus {
     pub latest_tag: Option<String>,
     pub release_url: Option<String>,
     pub asset_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_sha256_url: Option<String>,
     pub auto_update_enabled: bool,
     pub interval_mins: u64,
     pub repo: String,
@@ -115,6 +118,7 @@ impl AutoUpdater {
             latest_tag: None,
             release_url: None,
             asset_url: None,
+            asset_sha256_url: None,
             auto_update_enabled: cfg.enabled,
             interval_mins: cfg.interval_mins,
             repo: cfg.repo.clone(),
@@ -198,7 +202,10 @@ impl AutoUpdater {
             .trim_start_matches('V')
             .to_string();
         let update_available = is_newer_version(CURRENT_VERSION, &latest_ver);
-        let asset_url = select_macos_tarball_asset(&release.assets)
+        let picked_asset = select_macos_tarball_asset(&release.assets);
+        let asset_url = picked_asset.map(|a| a.browser_download_url.clone());
+        let asset_sha256_url = picked_asset
+            .and_then(|a| select_sha256_asset(&release.assets, &a.name))
             .map(|a| a.browser_download_url.clone());
 
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,6 +213,7 @@ impl AutoUpdater {
         st.latest_tag = Some(release.tag_name);
         st.release_url = Some(release.html_url);
         st.asset_url = asset_url;
+        st.asset_sha256_url = asset_sha256_url;
         st.update_available = update_available;
         st.last_checked_at = Some(Utc::now());
         st.last_error = None;
@@ -220,10 +228,10 @@ impl AutoUpdater {
             return Ok(None);
         }
 
-        let asset_url = checked
-            .asset_url
-            .clone()
-            .ok_or_else(|| "Latest GitHub release has no matching macOS tarball asset".to_string())?;
+        let asset_url = checked.asset_url.clone().ok_or_else(|| {
+            "Latest GitHub release has no matching macOS tarball asset".to_string()
+        })?;
+        let sha256_url = checked.asset_sha256_url.clone();
         let target_version = checked
             .latest_version
             .clone()
@@ -239,7 +247,7 @@ impl AutoUpdater {
         }
 
         let result = self
-            .download_and_swap(&asset_url, &target_version)
+            .download_and_swap(&asset_url, sha256_url.as_deref(), &target_version)
             .await;
 
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -258,7 +266,12 @@ impl AutoUpdater {
         }
     }
 
-    async fn download_and_swap(&self, asset_url: &str, target_version: &str) -> Result<(), String> {
+    async fn download_and_swap(
+        &self,
+        asset_url: &str,
+        sha256_url: Option<&str>,
+        target_version: &str,
+    ) -> Result<(), String> {
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Failed to locate current executable: {}", e))?;
         let exe_dir = current_exe
@@ -306,85 +319,119 @@ impl AutoUpdater {
             }
         };
 
+        // Verify SHA-256 checksum if a matching .sha256 asset exists in the release
+        if let Some(checksum_url) = sha256_url {
+            let mut c_req = self.http.get(checksum_url);
+            if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+                if !token.trim().is_empty() {
+                    c_req = c_req.bearer_auth(token.trim());
+                }
+            }
+            let c_resp = match c_req.send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    cleanup();
+                    return Err(format!(
+                        "SHA-256 checksum download failed with HTTP {}",
+                        r.status()
+                    ));
+                }
+                Err(e) => {
+                    cleanup();
+                    return Err(format!("SHA-256 checksum download failed: {}", e));
+                }
+            };
+            let checksum_text = match c_resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    cleanup();
+                    return Err(format!("Failed reading SHA-256 checksum: {}", e));
+                }
+            };
+            if let Err(e) = verify_sha256_bytes(&bytes, &checksum_text) {
+                cleanup();
+                return Err(e);
+            }
+            info!("Verified SHA-256 checksum for downloaded release tarball");
+        }
+
         let tarball_path = tmp_dir.join("release.tar.gz");
         if let Err(e) = tokio::fs::write(&tarball_path, &bytes).await {
             cleanup();
             return Err(format!("Failed to write tarball: {}", e));
         }
 
-        // Extract using macOS native /usr/bin/tar
-        let tar_status = Command::new("/usr/bin/tar")
-            .args([
-                "-xzf",
-                tarball_path.to_str().unwrap_or_default(),
-                "-C",
-                tmp_dir.to_str().unwrap_or_default(),
-            ])
-            .status();
+        // Run blocking tar extraction, binary verification, and atomic swap on a blocking thread
+        let tmp_dir_blocking = tmp_dir.clone();
+        let current_exe_blocking = current_exe.clone();
+        let exe_dir_blocking = exe_dir.clone();
+        let install_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let tar_status = Command::new("/usr/bin/tar")
+                .args([
+                    "-xzf",
+                    tarball_path.to_str().unwrap_or_default(),
+                    "-C",
+                    tmp_dir_blocking.to_str().unwrap_or_default(),
+                ])
+                .status();
 
-        match tar_status {
-            Ok(s) if s.success() => {}
-            Ok(s) => {
-                cleanup();
-                return Err(format!("tar extraction exited with status {}", s));
+            match tar_status {
+                Ok(s) if s.success() => {}
+                Ok(s) => return Err(format!("tar extraction exited with status {}", s)),
+                Err(e) => return Err(format!("Failed to run tar: {}", e)),
             }
-            Err(e) => {
-                cleanup();
-                return Err(format!("Failed to run tar: {}", e));
-            }
-        }
 
-        let new_relay = tmp_dir.join("wechat-relay");
-        if !new_relay.exists() {
-            cleanup();
-            return Err("Extracted archive does not contain wechat-relay binary".to_string());
-        }
-
-        // Ensure executable bit and smoke-test `--version` before replacing
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&new_relay, std::fs::Permissions::from_mode(0o755));
-        }
-
-        let version_check = Command::new(&new_relay).arg("--version").output();
-        match version_check {
-            Ok(out) if out.status.success() => {
-                let ver_str = String::from_utf8_lossy(&out.stdout);
-                info!("Verified downloaded binary: {}", ver_str.trim());
+            let new_relay = tmp_dir_blocking.join("wechat-relay");
+            if !new_relay.exists() {
+                return Err("Extracted archive does not contain wechat-relay binary".to_string());
             }
-            Ok(out) => {
-                cleanup();
-                return Err(format!(
-                    "Downloaded wechat-relay failed --version check (exit {}): {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Err(e) => {
-                cleanup();
-                return Err(format!("Failed to execute downloaded binary: {}", e));
-            }
-        }
 
-        // Atomically replace current wechat-relay binary
-        if let Err(e) = atomic_install_binary(&new_relay, &current_exe) {
-            cleanup();
-            return Err(format!("Failed to replace wechat-relay binary: {}", e));
-        }
-
-        // Also update sibling wechat-mcp binary if present in archive
-        let new_mcp = tmp_dir.join("wechat-mcp");
-        if new_mcp.exists() {
-            let target_mcp = exe_dir.join("wechat-mcp");
-            if let Err(e) = atomic_install_binary(&new_mcp, &target_mcp) {
-                warn!("Updated wechat-relay, but failed to update sibling wechat-mcp: {}", e);
-            } else {
-                info!("Updated sibling binary {}", target_mcp.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&new_relay, std::fs::Permissions::from_mode(0o755));
             }
-        }
+
+            let version_check = Command::new(&new_relay).arg("--version").output();
+            match version_check {
+                Ok(out) if out.status.success() => {
+                    let ver_str = String::from_utf8_lossy(&out.stdout);
+                    info!("Verified downloaded binary: {}", ver_str.trim());
+                }
+                Ok(out) => {
+                    return Err(format!(
+                        "Downloaded wechat-relay failed --version check (exit {}): {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Err(e) => return Err(format!("Failed to execute downloaded binary: {}", e)),
+            }
+
+            atomic_install_binary(&new_relay, &current_exe_blocking)
+                .map_err(|e| format!("Failed to replace wechat-relay binary: {}", e))?;
+
+            let new_mcp = tmp_dir_blocking.join("wechat-mcp");
+            if new_mcp.exists() {
+                let target_mcp = exe_dir_blocking.join("wechat-mcp");
+                if let Err(e) = atomic_install_binary(&new_mcp, &target_mcp) {
+                    warn!(
+                        "Updated wechat-relay, but failed to update sibling wechat-mcp: {}",
+                        e
+                    );
+                } else {
+                    info!("Updated sibling binary {}", target_mcp.display());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Updater blocking task panicked: {}", e))
+        .and_then(|r| r);
 
         cleanup();
+        install_res?;
         info!(
             "Successfully installed wechat-relay v{} at {}",
             target_version,
@@ -439,6 +486,39 @@ impl AutoUpdater {
     }
 }
 
+fn select_sha256_asset<'a>(
+    assets: &'a [GitHubAsset],
+    tarball_name: &str,
+) -> Option<&'a GitHubAsset> {
+    let exact = format!("{}.sha256", tarball_name).to_lowercase();
+    let exact_sum = format!("{}.sha256sum", tarball_name).to_lowercase();
+    assets.iter().find(|a| {
+        let n = a.name.to_lowercase();
+        n == exact || n == exact_sum
+    })
+}
+
+fn verify_sha256_bytes(bytes: &[u8], checksum_file_text: &str) -> Result<(), String> {
+    let expected = checksum_file_text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid SHA-256 checksum asset format".to_string());
+    }
+    let digest = Sha256::digest(bytes);
+    let actual: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 checksum mismatch: expected {}, got {}",
+            expected, actual
+        ));
+    }
+    Ok(())
+}
+
 fn atomic_install_binary(src: &Path, dst: &Path) -> Result<(), String> {
     let parent = dst
         .parent()
@@ -449,8 +529,14 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> Result<(), String> {
         .unwrap_or("wechat-relay");
     let staged = parent.join(format!(".{}.new.{}", file_name, std::process::id()));
 
-    std::fs::copy(src, &staged)
-        .map_err(|e| format!("copy {} -> {} failed: {}", src.display(), staged.display(), e))?;
+    std::fs::copy(src, &staged).map_err(|e| {
+        format!(
+            "copy {} -> {} failed: {}",
+            src.display(),
+            staged.display(),
+            e
+        )
+    })?;
 
     #[cfg(unix)]
     {
@@ -461,12 +547,22 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> Result<(), String> {
 
     // Re-sign ad-hoc on macOS if codesign is available so Gatekeeper/Apple Silicon is happy
     let _ = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-", staged.to_str().unwrap_or_default()])
+        .args([
+            "--force",
+            "--sign",
+            "-",
+            staged.to_str().unwrap_or_default(),
+        ])
         .output();
 
     if let Err(e) = std::fs::rename(&staged, dst) {
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("rename {} -> {} failed: {}", staged.display(), dst.display(), e));
+        return Err(format!(
+            "rename {} -> {} failed: {}",
+            staged.display(),
+            dst.display(),
+            e
+        ));
     }
     Ok(())
 }
@@ -500,5 +596,16 @@ mod tests {
         ];
         let picked = select_macos_tarball_asset(&assets).unwrap();
         assert_eq!(picked.name, "wechat-relay-macos-arm64.tar.gz");
+    }
+
+    #[test]
+    fn verifies_sha256_checksum_asset() {
+        let data = b"hello wechat-relay";
+        let digest = Sha256::digest(data);
+        let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+        let line = format!("{}  wechat-relay-macos-arm64.tar.gz\n", hex);
+        assert!(verify_sha256_bytes(data, &line).is_ok());
+        assert!(verify_sha256_bytes(b"tampered", &line).is_err());
+        assert!(verify_sha256_bytes(data, "not-a-hex-digest").is_err());
     }
 }

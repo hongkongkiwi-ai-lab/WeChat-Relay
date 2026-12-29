@@ -2,24 +2,24 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use wechat_protocol::{
-    ChatInfo, ChatMessage, ContactEntry, FavoriteItem, FriendRequest, MomentItem,
-    Rect, SearchHit, ToolResponse, UnreadDelta, WeChatCommand, WeChatStatus,
+    ChatInfo, ChatMessage, ContactEntry, FavoriteItem, FriendRequest, MomentItem, Rect, SearchHit,
+    ToolResponse, UnreadDelta, WeChatCommand, WeChatStatus,
 };
 
 use crate::error::{Result, WeChatError};
 use crate::ffi;
 use crate::input::{
-    click_local, find_ocr_target, open_chat_by_name, paste_files, paste_text, press_key,
-    right_click_local, scroll_local, sleep_ms, type_text, FLAG_COMMAND, KEY_A, KEY_BACKSPACE,
-    KEY_ESCAPE, KEY_RETURN,
+    FLAG_COMMAND, KEY_A, KEY_BACKSPACE, KEY_ESCAPE, KEY_RETURN, click_local, find_ocr_target,
+    open_chat_by_name, paste_files, paste_text, press_key, right_click_local, scroll_local,
+    sleep_ms, type_text,
 };
 use crate::lock::FairGuiLock;
 use crate::vision::{
-    detect_active_chat_title, find_main_window, find_wechat_instances,
-    find_wechat_instances_enriched, parse_chat_messages, parse_sidebar_chats, MainWindowLayout,
-    WindowSnapshot,
+    MainWindowLayout, WindowSnapshot, detect_active_chat_title, find_main_window,
+    find_wechat_instances, find_wechat_instances_enriched, parse_chat_messages,
+    parse_sidebar_chats,
 };
 
 /// Thread-safe WeChat automation engine shared by Relay, MCP, and Desktop.
@@ -210,12 +210,7 @@ impl WeChatEngine {
                 remark,
                 description,
                 pid,
-            } => self.edit_contact_info(
-                &chat_name,
-                remark.as_deref(),
-                description.as_deref(),
-                pid,
-            ),
+            } => self.edit_contact_info(&chat_name, remark.as_deref(), description.as_deref(), pid),
             WeChatCommand::EditGroupChatInfo {
                 chat_name,
                 group_remark,
@@ -410,7 +405,9 @@ impl WeChatEngine {
             active_chat,
             login_state,
         };
-        Ok(ToolResponse::ok_value(serde_json::to_value(status).unwrap()))
+        Ok(ToolResponse::ok_value(
+            serde_json::to_value(status).unwrap(),
+        ))
     }
 
     pub fn get_login_qr(&self, pid: Option<i32>) -> Result<ToolResponse> {
@@ -424,7 +421,12 @@ impl WeChatEngine {
         let win = find_main_window(pid)?;
         let snap = WindowSnapshot::capture(win, false)?;
         let login_state = crate::vision::detect_login_state(&snap);
-        let full = Rect::new(0.0, 0.0, snap.window.bounds.width, snap.window.bounds.height);
+        let full = Rect::new(
+            0.0,
+            0.0,
+            snap.window.bounds.width,
+            snap.window.bounds.height,
+        );
         let (rgba, w, h) = snap.crop_rgba_logical(full);
         let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
             return Err(WeChatError::new(
@@ -567,7 +569,12 @@ impl WeChatEngine {
             let mut fresh = Vec::new();
             let mut page_counts: HashMap<String, usize> = HashMap::new();
             for m in page_msgs {
-                let base_key = format!("{:?}|{}|{}", m.sender, m.time.as_deref().unwrap_or(""), m.text);
+                let base_key = format!(
+                    "{:?}|{}|{}",
+                    m.sender,
+                    m.time.as_deref().unwrap_or(""),
+                    m.text
+                );
                 let occ = page_counts.entry(base_key.clone()).or_insert(0);
                 *occ += 1;
                 let key = format!("{}#{}", base_key, *occ);
@@ -611,6 +618,39 @@ impl WeChatEngine {
         })))
     }
 
+    /// Passively read visible messages from the currently open chat without triggering
+    /// Cmd+F searches, clicks, or scrolling. Returns `Ok(None)` if no active chat is detected
+    /// or if `expected_chat` is provided and does not match the currently open chat header.
+    pub fn snapshot_active_chat_messages(
+        &self,
+        expected_chat: Option<&str>,
+        limit: usize,
+        pid: Option<i32>,
+    ) -> Result<Option<(String, Vec<ChatMessage>)>> {
+        let _guard = self.gui_lock.lock();
+        let win = find_main_window(pid)?;
+        let snap = WindowSnapshot::capture(win, false)?;
+        let layout = MainWindowLayout::detect(&snap);
+        let Some(current) = detect_active_chat_title(&snap, &layout) else {
+            return Ok(None);
+        };
+        let current = current.trim().to_string();
+        if current.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exp) = expected_chat {
+            if !exp.trim().is_empty() && !crate::input::titles_match(&current, exp) {
+                return Ok(None);
+            }
+        }
+        let mut msgs = parse_chat_messages(&snap, &layout);
+        if limit > 0 && msgs.len() > limit {
+            let start = msgs.len().saturating_sub(limit);
+            msgs = msgs[start..].to_vec();
+        }
+        Ok(Some((current, msgs)))
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // 3. Search
     // ─────────────────────────────────────────────────────────────────────────
@@ -621,14 +661,17 @@ impl WeChatEngine {
         chat_name: Option<&str>,
         limit: usize,
         offset: usize,
-        _max_chats: usize,
+        max_chats: usize,
         pid: Option<i32>,
     ) -> Result<ToolResponse> {
         let _guard = self.gui_lock.lock();
         let win = find_main_window(pid)?;
         let q = query.trim();
         if q.is_empty() {
-            return Err(WeChatError::new("invalid_argument", "query cannot be empty."));
+            return Err(WeChatError::new(
+                "invalid_argument",
+                "query cannot be empty.",
+            ));
         }
 
         let mut hits: Vec<SearchHit> = Vec::new();
@@ -663,7 +706,12 @@ impl WeChatEngine {
             let res_snap = WindowSnapshot::capture(win.clone(), false)?;
             let res_layout = MainWindowLayout::detect(&res_snap);
             let rows = parse_sidebar_chats(&res_snap, &res_layout);
-            for r in rows {
+            let chat_cap = if max_chats == 0 {
+                usize::MAX
+            } else {
+                max_chats
+            };
+            for r in rows.into_iter().take(chat_cap) {
                 hits.push(SearchHit {
                     chat_name: r.name,
                     sender: None,
@@ -700,40 +748,52 @@ impl WeChatEngine {
         let win = find_main_window(pid)?;
         let opened = open_chat_by_name(&win, chat_name)?;
 
-        // Gather messages and filter by query/category
+        // Gather messages and filter by query/category/date range
         let snap = WindowSnapshot::capture(win.clone(), false)?;
         let layout = MainWindowLayout::detect(&snap);
         let msgs = parse_chat_messages(&snap, &layout);
         let q_lower = query.map(|s| s.trim().to_lowercase());
+        let today = chrono::Local::now().date_naive();
 
-        let filtered: Vec<SearchHit> = msgs
-            .into_iter()
-            .filter(|m| {
-                if let Some(ref ql) = q_lower {
-                    if !ql.is_empty() && !m.text.to_lowercase().contains(ql) {
-                        return false;
-                    }
+        let mut last_time: Option<String> = None;
+        let mut matched: Vec<SearchHit> = Vec::new();
+        for m in msgs {
+            if let Some(ref t) = m.time {
+                if !t.trim().is_empty() {
+                    last_time = Some(t.clone());
                 }
-                if category != "all" {
-                    let mt = m.msg_type.as_deref().unwrap_or("text");
-                    if category == "links" && !m.text.contains("http") {
-                        return false;
-                    }
-                    if category == "files" && mt != "file" && !m.text.contains('.') {
-                        return false;
-                    }
+            }
+            let effective_time = m.time.as_deref().or(last_time.as_deref());
+            if !message_matches_date_range(effective_time, date_from, date_to, today) {
+                continue;
+            }
+            if let Some(ref ql) = q_lower {
+                if !ql.is_empty() && !m.text.to_lowercase().contains(ql) {
+                    continue;
                 }
-                true
-            })
-            .skip(offset)
-            .take(limit.max(1))
-            .map(|m| SearchHit {
+            }
+            if category != "all" {
+                let mt = m.msg_type.as_deref().unwrap_or("text");
+                if category == "links" && !m.text.contains("http") {
+                    continue;
+                }
+                if category == "files" && mt != "file" && !m.text.contains('.') {
+                    continue;
+                }
+            }
+            matched.push(SearchHit {
                 chat_name: opened.clone(),
                 sender: Some(format!("{:?}", m.sender)),
                 text: m.text,
                 time: m.time,
                 category: Some(category.to_string()),
-            })
+            });
+        }
+
+        let filtered: Vec<SearchHit> = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit.max(1))
             .collect();
 
         Ok(ToolResponse::ok_value(json!({
@@ -800,14 +860,24 @@ impl WeChatEngine {
                 let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
                 if let Some(q_item) = find_ocr_target(
                     &menu_snap,
-                    Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height()),
+                    Rect::new(
+                        0.0,
+                        0.0,
+                        menu_snap.logical_width(),
+                        menu_snap.logical_height(),
+                    ),
                     "Quote",
                     1,
                 )
                 .or_else(|| {
                     find_ocr_target(
                         &menu_snap,
-                        Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height()),
+                        Rect::new(
+                            0.0,
+                            0.0,
+                            menu_snap.logical_width(),
+                            menu_snap.logical_height(),
+                        ),
                         "引用",
                         1,
                     )
@@ -941,12 +1011,20 @@ impl WeChatEngine {
         sleep_ms(220);
 
         let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            menu_snap.logical_width(),
+            menu_snap.logical_height(),
+        );
         let fwd_item = find_ocr_target(&menu_snap, full, "Forward", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "转发", 1))
             .ok_or_else(|| {
                 let _ = press_key(&win, KEY_ESCAPE, 0);
-                WeChatError::new("menu_item_not_found", "Could not find Forward context menu item.")
+                WeChatError::new(
+                    "menu_item_not_found",
+                    "Could not find Forward context menu item.",
+                )
             })?;
 
         let (fx, fy) = fwd_item.center();
@@ -1013,7 +1091,12 @@ impl WeChatEngine {
         sleep_ms(220);
 
         let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            menu_snap.logical_width(),
+            menu_snap.logical_height(),
+        );
         let item = find_ocr_target(&menu_snap, full, "Recall", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "撤回", 1))
             .ok_or_else(|| {
@@ -1067,7 +1150,12 @@ impl WeChatEngine {
         sleep_ms(220);
 
         let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            menu_snap.logical_width(),
+            menu_snap.logical_height(),
+        );
         let item = find_ocr_target(&menu_snap, full, "Delete", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "删除", 1))
             .ok_or_else(|| {
@@ -1114,16 +1202,18 @@ impl WeChatEngine {
             WeChatError::new("io_error", format!("Failed to create output_dir: {}", e))
         })?;
 
-        let is_placeholder_query = query.map(|q| {
-            let l = q.trim().to_lowercase();
-            l.is_empty()
-                || l.contains("[photo]")
-                || l.contains("[image]")
-                || l.contains("[图片]")
-                || l.contains("[sticker]")
-                || l.contains("[表情]")
-                || l.contains("[动画表情]")
-        }).unwrap_or(true);
+        let is_placeholder_query = query
+            .map(|q| {
+                let l = q.trim().to_lowercase();
+                l.is_empty()
+                    || l.contains("[photo]")
+                    || l.contains("[image]")
+                    || l.contains("[图片]")
+                    || l.contains("[sticker]")
+                    || l.contains("[表情]")
+                    || l.contains("[动画表情]")
+            })
+            .unwrap_or(true);
 
         let target_rect = query
             .filter(|_| !is_placeholder_query)
@@ -1145,7 +1235,12 @@ impl WeChatEngine {
             let _ = right_click_local(&win, tx, ty);
             sleep_ms(220);
             if let Ok(menu_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
-                let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+                let full = Rect::new(
+                    0.0,
+                    0.0,
+                    menu_snap.logical_width(),
+                    menu_snap.logical_height(),
+                );
                 if let Some(save_item) = find_ocr_target(&menu_snap, full, "Save As", 1)
                     .or_else(|| find_ocr_target(&menu_snap, full, "另存为", 1))
                 {
@@ -1270,7 +1365,12 @@ impl WeChatEngine {
             let _ = right_click_local(&win, cx, cy);
             sleep_ms(220);
             if let Ok(menu_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
-                let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+                let full = Rect::new(
+                    0.0,
+                    0.0,
+                    menu_snap.logical_width(),
+                    menu_snap.logical_height(),
+                );
                 if let Some(copy_item) = find_ocr_target(&menu_snap, full, "Copy Link", 1)
                     .or_else(|| find_ocr_target(&menu_snap, full, "复制链接", 1))
                     .or_else(|| find_ocr_target(&menu_snap, full, "Copy", 1))
@@ -1304,6 +1404,16 @@ impl WeChatEngine {
         }
 
         let primary_url = urls.first().cloned();
+        let mut content: Option<String> = None;
+        let mut content_error: Option<String> = None;
+        if include_content {
+            if let Some(ref url) = primary_url {
+                match fetch_public_webpage_text(url) {
+                    Ok(text) => content = Some(text),
+                    Err(e) => content_error = Some(e),
+                }
+            }
+        }
         Ok(ToolResponse::ok_value(json!({
             "chat_name": opened,
             "query": query,
@@ -1311,6 +1421,8 @@ impl WeChatEngine {
             "primary_url": primary_url,
             "urls": urls,
             "include_content": include_content,
+            "content": content,
+            "content_error": content_error,
         })))
     }
 
@@ -1361,7 +1473,10 @@ impl WeChatEngine {
         let rect = row_rect.ok_or_else(|| {
             WeChatError::new(
                 "chat_not_visible",
-                format!("Chat '{}' is not currently visible in the sidebar.", chat_name),
+                format!(
+                    "Chat '{}' is not currently visible in the sidebar.",
+                    chat_name
+                ),
             )
         })?;
 
@@ -1382,14 +1497,22 @@ impl WeChatEngine {
         };
 
         let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            menu_snap.logical_width(),
+            menu_snap.logical_height(),
+        );
         let item = find_ocr_target(&menu_snap, full, labels.0, 1)
             .or_else(|| find_ocr_target(&menu_snap, full, labels.1, 1))
             .ok_or_else(|| {
                 let _ = press_key(&win, KEY_ESCAPE, 0);
                 WeChatError::new(
                     "menu_item_not_found",
-                    format!("Context menu item for '{}' ({}/{}) not found.", action, labels.0, labels.1),
+                    format!(
+                        "Context menu item for '{}' ({}/{}) not found.",
+                        action, labels.0, labels.1
+                    ),
                 )
             })?;
 
@@ -1434,30 +1557,7 @@ impl WeChatEngine {
         // Dismiss drawer
         press_key(&win, KEY_ESCAPE, 0)?;
 
-        let member_count = extract_member_count(&opened);
-        let is_group = member_count.is_some()
-            || lines.iter().any(|l| {
-                l.contains("Group Notice")
-                    || l.contains("群公告")
-                    || l.contains("My Alias")
-                    || l.contains("我在本群的昵称")
-            });
-
-        let info = ChatInfo {
-            chat_name: opened,
-            is_group,
-            member_count,
-            group_notice: None,
-            group_remark: None,
-            my_alias: None,
-            members: Vec::new(),
-            wechat_id: None,
-            nickname: None,
-            remark: None,
-            region: None,
-            description: None,
-            tags: Vec::new(),
-        };
+        let info = parse_chat_info_drawer_lines(&opened, &lines);
 
         let mut val = serde_json::to_value(info).unwrap();
         if let Value::Object(ref mut m) = val {
@@ -1658,7 +1758,12 @@ impl WeChatEngine {
         }
         // Confirm group creation by clicking Done/完成 or pressing Return
         if let Ok(dialog_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
-            let full = Rect::new(0.0, 0.0, dialog_snap.logical_width(), dialog_snap.logical_height());
+            let full = Rect::new(
+                0.0,
+                0.0,
+                dialog_snap.logical_width(),
+                dialog_snap.logical_height(),
+            );
             if let Some(done_btn) = find_ocr_target(&dialog_snap, full, "Done", 1)
                 .or_else(|| find_ocr_target(&dialog_snap, full, "完成", 1))
                 .or_else(|| find_ocr_target(&dialog_snap, full, "OK", 1))
@@ -1701,7 +1806,10 @@ impl WeChatEngine {
         if !valid.contains(&action) {
             return Err(WeChatError::new(
                 "invalid_argument",
-                format!("Invalid group action '{}'. Expected one of: {:?}", action, valid),
+                format!(
+                    "Invalid group action '{}'. Expected one of: {:?}",
+                    action, valid
+                ),
             ));
         }
 
@@ -1800,7 +1908,9 @@ impl WeChatEngine {
                         paste_text(&win, text)?;
                         sleep_ms(180);
                         // Click Done/Publish button so the notice is saved instead of discarded by Escape
-                        if let Ok(notice_snap) = WindowSnapshot::capture_with_popups(win.clone(), false) {
+                        if let Ok(notice_snap) =
+                            WindowSnapshot::capture_with_popups(win.clone(), false)
+                        {
                             let full = Rect::new(
                                 0.0,
                                 0.0,
@@ -1822,7 +1932,13 @@ impl WeChatEngine {
                 }
             }
             "leave_group" => {
-                scroll_local(&win, drawer_rect.center().0, drawer_rect.center().1, -240, 4)?;
+                scroll_local(
+                    &win,
+                    drawer_rect.center().0,
+                    drawer_rect.center().1,
+                    -240,
+                    4,
+                )?;
                 sleep_ms(200);
                 let bottom_snap = WindowSnapshot::capture(win.clone(), false)?;
                 if let Some(btn) = find_ocr_target(&bottom_snap, drawer_rect, "Leave", 1)
@@ -1887,7 +2003,12 @@ impl WeChatEngine {
         sleep_ms(450);
 
         let res_snap = WindowSnapshot::capture(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, res_snap.logical_width(), res_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            res_snap.logical_width(),
+            res_snap.logical_height(),
+        );
         let mut request_sent = false;
         if let Some(add_btn) = find_ocr_target(&res_snap, full, "Add to Contacts", 1)
             .or_else(|| find_ocr_target(&res_snap, full, "添加到通讯录", 1))
@@ -1983,7 +2104,12 @@ impl WeChatEngine {
             let boxes = nf_snap.ocr_rect(layout.message_area_rect);
             for b in boxes.into_iter().take(limit.max(1)) {
                 let txt = b.text.trim();
-                if txt.len() > 1 && txt != "Accept" && txt != "接受" && txt != "Added" && txt != "已添加" {
+                if txt.len() > 1
+                    && txt != "Accept"
+                    && txt != "接受"
+                    && txt != "Added"
+                    && txt != "已添加"
+                {
                     requests.push(FriendRequest {
                         name: txt.to_string(),
                         message: None,
@@ -2046,7 +2172,11 @@ impl WeChatEngine {
                     layout.message_area_rect.width,
                     row.height + 40.0,
                 );
-                let label = if action == "accept" { ("Accept", "接受") } else { ("Ignore", "忽略") };
+                let label = if action == "accept" {
+                    ("Accept", "接受")
+                } else {
+                    ("Ignore", "忽略")
+                };
                 if let Some(btn) = find_ocr_target(&nf_snap, row_band, label.0, 1)
                     .or_else(|| find_ocr_target(&nf_snap, row_band, label.1, 1))
                 {
@@ -2084,7 +2214,10 @@ impl WeChatEngine {
         if !valid.contains(&action) {
             return Err(WeChatError::new(
                 "invalid_argument",
-                format!("Invalid contact action '{}'. Expected one of: {:?}", action, valid),
+                format!(
+                    "Invalid contact action '{}'. Expected one of: {:?}",
+                    action, valid
+                ),
             ));
         }
         let _guard = self.gui_lock.lock();
@@ -2171,11 +2304,24 @@ impl WeChatEngine {
 
         let mut moments: Vec<MomentItem> = Vec::new();
         if let Ok(m_snap) = WindowSnapshot::capture(moments_win, false) {
-            let full = Rect::new(0.0, 60.0, m_snap.logical_width(), (m_snap.logical_height() - 60.0).max(100.0));
+            let full = Rect::new(
+                0.0,
+                60.0,
+                m_snap.logical_width(),
+                (m_snap.logical_height() - 60.0).max(100.0),
+            );
             let boxes = m_snap.ocr_rect(full);
             for (idx, chunk) in boxes.chunks(3).skip(offset).take(limit.max(1)).enumerate() {
-                let author = chunk.first().map(|b| b.text.trim().to_string()).unwrap_or_else(|| format!("Post {}", idx + 1));
-                let text = chunk.iter().skip(1).map(|b| b.text.trim()).collect::<Vec<_>>().join(" ");
+                let author = chunk
+                    .first()
+                    .map(|b| b.text.trim().to_string())
+                    .unwrap_or_else(|| format!("Post {}", idx + 1));
+                let text = chunk
+                    .iter()
+                    .skip(1)
+                    .map(|b| b.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 moments.push(MomentItem {
                     author,
                     text,
@@ -2217,7 +2363,10 @@ impl WeChatEngine {
         if !valid.contains(&action) {
             return Err(WeChatError::new(
                 "invalid_argument",
-                format!("Invalid moment action '{}'. Expected one of: {:?}", action, valid),
+                format!(
+                    "Invalid moment action '{}'. Expected one of: {:?}",
+                    action, valid
+                ),
             ));
         }
         let _guard = self.gui_lock.lock();
@@ -2253,7 +2402,11 @@ impl WeChatEngine {
             let needle = query.or(author).unwrap_or("");
             if !needle.is_empty() {
                 if let Some(target) = find_ocr_target(&m_snap, full, needle, 1) {
-                    click_local(&moments_win, m_snap.logical_width() - 36.0, target.bottom() + 18.0)?;
+                    click_local(
+                        &moments_win,
+                        m_snap.logical_width() - 36.0,
+                        target.bottom() + 18.0,
+                    )?;
                     sleep_ms(220);
                     if let Ok(pop_snap) = WindowSnapshot::capture(moments_win.clone(), false) {
                         let lbl = if action == "like" || action == "unlike" {
@@ -2354,7 +2507,12 @@ impl WeChatEngine {
 
         let mut published = false;
         if let Ok(post_snap) = WindowSnapshot::capture(moments_win.clone(), false) {
-            let full = Rect::new(0.0, 0.0, post_snap.logical_width(), post_snap.logical_height());
+            let full = Rect::new(
+                0.0,
+                0.0,
+                post_snap.logical_width(),
+                post_snap.logical_height(),
+            );
             if let Some(btn) = find_ocr_target(&post_snap, full, "Post", 1)
                 .or_else(|| find_ocr_target(&post_snap, full, "发表", 1))
             {
@@ -2389,20 +2547,26 @@ impl WeChatEngine {
         let snap = WindowSnapshot::capture(win.clone(), false)?;
         let layout = MainWindowLayout::detect(&snap);
 
-        let rect = find_ocr_target(&snap, layout.message_area_rect, query, occurrence)
-            .ok_or_else(|| {
+        let rect = find_ocr_target(&snap, layout.message_area_rect, query, occurrence).ok_or_else(
+            || {
                 WeChatError::new(
                     "message_not_found",
                     format!("No message matching '{}' found on screen.", query),
                 )
-            })?;
+            },
+        )?;
 
         let (bx, by) = rect.center();
         right_click_local(&win, bx, by)?;
         sleep_ms(220);
 
         let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            menu_snap.logical_width(),
+            menu_snap.logical_height(),
+        );
         let item = find_ocr_target(&menu_snap, full, "Favorite", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "收藏", 1))
             .ok_or_else(|| {
@@ -2531,7 +2695,8 @@ impl WeChatEngine {
 
         let idx = favorite_index.unwrap_or(1).max(1);
         let sticker_icon_x = layout.composer_toolbar_rect.x + 24.0;
-        let sticker_icon_y = layout.composer_toolbar_rect.y + layout.composer_toolbar_rect.height / 2.0;
+        let sticker_icon_y =
+            layout.composer_toolbar_rect.y + layout.composer_toolbar_rect.height / 2.0;
         click_local(&win, sticker_icon_x, sticker_icon_y)?;
         sleep_ms(300);
 
@@ -2592,7 +2757,12 @@ impl WeChatEngine {
         sleep_ms(220);
 
         let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-        let full = Rect::new(0.0, 0.0, menu_snap.logical_width(), menu_snap.logical_height());
+        let full = Rect::new(
+            0.0,
+            0.0,
+            menu_snap.logical_width(),
+            menu_snap.logical_height(),
+        );
         let item = find_ocr_target(&menu_snap, full, "Audio to Text", 1)
             .or_else(|| find_ocr_target(&menu_snap, full, "Convert to Text", 1))
             .or_else(|| find_ocr_target(&menu_snap, full, "转文字", 1))
@@ -2726,5 +2896,552 @@ fn detect_visual_media_bubble(
     let ly = area.y + (chosen.1 as f64 / scale_y) - pad;
     let lw = ((chosen.2 - chosen.0) as f64 / scale_x) + pad * 2.0;
     let lh = ((chosen.3 - chosen.1) as f64 / scale_y) + pad * 2.0;
-    Some(Rect::new(lx.max(area.x), ly.max(area.y), lw.min(area.width), lh.min(area.height)))
+    Some(Rect::new(
+        lx.max(area.x),
+        ly.max(area.y),
+        lw.min(area.width),
+        lh.min(area.height),
+    ))
+}
+
+fn is_drawer_section_label(s: &str) -> bool {
+    let t = s.trim();
+    matches!(
+        t,
+        "Group Name"
+            | "群聊名称"
+            | "Group Notice"
+            | "群公告"
+            | "Group Remark"
+            | "备注"
+            | "备注名"
+            | "Remark"
+            | "My Alias in Group"
+            | "My Alias"
+            | "我在本群的昵称"
+            | "WeChat ID"
+            | "微信号"
+            | "Region"
+            | "地区"
+            | "Search Chat History"
+            | "查找聊天记录"
+            | "Mute Notifications"
+            | "消息免打扰"
+            | "Sticky on Top"
+            | "置顶聊天"
+            | "Save to Contacts"
+            | "保存到通讯录"
+            | "Show Member Nicknames"
+            | "显示群成员昵称"
+            | "Clear Chat History"
+            | "清空聊天记录"
+            | "Leave Group"
+            | "退出群聊"
+            | "Delete and Leave"
+            | "删除并退出"
+    )
+}
+
+fn is_drawer_placeholder(s: &str) -> bool {
+    let l = s.trim().to_lowercase();
+    l.is_empty()
+        || matches!(
+            l.as_str(),
+            "not set" | "none" | "empty" | "未设置" | "无" | "暂无" | "点击设置" | "add" | "添加"
+        )
+}
+
+fn extract_inline_or_next(lines: &[String], idx: usize, labels: &[&str]) -> Option<String> {
+    let line = lines[idx].trim();
+    for label in labels {
+        if let Some(rest) = line.strip_prefix(label) {
+            let trimmed = rest.trim_start_matches([':', '：', ' ']).trim();
+            if !trimmed.is_empty() && !is_drawer_placeholder(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            if let Some(next) = lines.get(idx + 1).map(|s| s.trim()) {
+                if !next.is_empty()
+                    && !is_drawer_section_label(next)
+                    && !is_drawer_placeholder(next)
+                {
+                    return Some(next.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_chat_info_drawer_lines(opened: &str, lines: &[String]) -> ChatInfo {
+    let mut member_count = extract_member_count(opened);
+    if member_count.is_none() {
+        static MEMBER_COUNT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = MEMBER_COUNT_RE.get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)(?:members?|群成员)[^\d]{0,6}(\d{1,5})|(\d{1,5})\s*(?:members?|人)",
+            )
+            .unwrap()
+        });
+        for l in lines {
+            if let Some(c) = extract_member_count(l) {
+                member_count = Some(c);
+                break;
+            }
+            if let Some(caps) = re.captures(l) {
+                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                    if let Ok(n) = m.as_str().parse::<u32>() {
+                        member_count = Some(n);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let is_group = member_count.is_some()
+        || lines.iter().any(|l| {
+            l.contains("Group Notice")
+                || l.contains("群公告")
+                || l.contains("My Alias")
+                || l.contains("我在本群的昵称")
+                || l.contains("Group Name")
+                || l.contains("群聊名称")
+        });
+
+    let mut group_notice: Option<String> = None;
+    let mut group_remark: Option<String> = None;
+    let mut my_alias: Option<String> = None;
+    let mut wechat_id: Option<String> = None;
+    let mut remark: Option<String> = None;
+    let mut region: Option<String> = None;
+
+    for i in 0..lines.len() {
+        if group_notice.is_none() {
+            group_notice = extract_inline_or_next(lines, i, &["Group Notice", "群公告"]);
+        }
+        if my_alias.is_none() {
+            my_alias = extract_inline_or_next(
+                lines,
+                i,
+                &["My Alias in Group", "My Alias", "我在本群的昵称"],
+            );
+        }
+        if wechat_id.is_none() {
+            wechat_id = extract_inline_or_next(lines, i, &["WeChat ID", "微信号"]);
+        }
+        if region.is_none() {
+            region = extract_inline_or_next(lines, i, &["Region", "地区"]);
+        }
+        if is_group {
+            if group_remark.is_none() {
+                group_remark = extract_inline_or_next(lines, i, &["Group Remark", "备注"]);
+            }
+        } else if remark.is_none() {
+            remark = extract_inline_or_next(lines, i, &["Remark", "备注名", "备注"]);
+        }
+    }
+
+    let mut members: Vec<String> = Vec::new();
+    if is_group {
+        let mut seen_members: HashSet<String> = HashSet::new();
+        for raw in lines {
+            let t = raw.trim();
+            if is_drawer_section_label(t)
+                || t.starts_with("Group Name")
+                || t.starts_with("群聊名称")
+                || t.starts_with("Group Notice")
+                || t.starts_with("群公告")
+            {
+                break;
+            }
+            let lower = t.to_lowercase();
+            if t.is_empty()
+                || t.len() > 64
+                || matches!(
+                    lower.as_str(),
+                    "+" | "-"
+                        | "add"
+                        | "remove"
+                        | "search"
+                        | "添加"
+                        | "移除"
+                        | "搜索"
+                        | "搜索群成员"
+                        | "search members"
+                        | "view more"
+                        | "查看更多"
+                        | "查看全部群成员"
+                )
+                || lower.starts_with("view more")
+                || t.starts_with("查看更多")
+                || t.starts_with("查看全部")
+            {
+                continue;
+            }
+            if seen_members.insert(t.to_string()) {
+                members.push(t.to_string());
+            }
+        }
+        if member_count.is_none() && !members.is_empty() {
+            member_count = Some(members.len() as u32);
+        }
+    }
+
+    ChatInfo {
+        chat_name: opened.to_string(),
+        is_group,
+        member_count,
+        group_notice,
+        group_remark,
+        my_alias,
+        members,
+        wechat_id,
+        nickname: None,
+        remark,
+        region,
+        description: None,
+        tags: Vec::new(),
+    }
+}
+
+fn parse_filter_date(raw: &str) -> Option<chrono::NaiveDate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix: String = trimmed.chars().take(10).collect();
+    chrono::NaiveDate::parse_from_str(&prefix, "%Y-%m-%d")
+        .or_else(|_| chrono::NaiveDate::parse_from_str(&prefix, "%Y/%m/%d"))
+        .ok()
+}
+
+fn parse_wechat_msg_date(raw: &str, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    if lower.contains("yesterday") || t.contains("昨天") {
+        return today.pred_opt();
+    }
+    // Full ISO / slash date: YYYY-MM-DD or YYYY/MM/DD
+    static YMD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ymd_re =
+        YMD_RE.get_or_init(|| regex::Regex::new(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})").unwrap());
+    if let Some(caps) = ymd_re.captures(t) {
+        let y: i32 = caps[1].parse().ok()?;
+        let m: u32 = caps[2].parse().ok()?;
+        let d: u32 = caps[3].parse().ok()?;
+        return chrono::NaiveDate::from_ymd_opt(y, m, d);
+    }
+    // Month/Day without year: M/D or M月D日
+    static MD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let md_re = MD_RE.get_or_init(|| regex::Regex::new(r"(\d{1,2})[/月](\d{1,2})日?").unwrap());
+    if let Some(caps) = md_re.captures(t) {
+        let m: u32 = caps[1].parse().ok()?;
+        let d: u32 = caps[2].parse().ok()?;
+        let year = chrono::Datelike::year(&today);
+        if let Some(dt) = chrono::NaiveDate::from_ymd_opt(year, m, d) {
+            return Some(if dt > today {
+                chrono::NaiveDate::from_ymd_opt(year - 1, m, d).unwrap_or(dt)
+            } else {
+                dt
+            });
+        }
+    }
+    // Time-only (e.g. "14:22", "上午 9:05") means today
+    static HM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let hm_re = HM_RE.get_or_init(|| regex::Regex::new(r"\b\d{1,2}:\d{2}\b").unwrap());
+    if hm_re.is_match(t) {
+        return Some(today);
+    }
+    None
+}
+
+fn message_matches_date_range(
+    msg_time: Option<&str>,
+    date_from: Option<&str>,
+    date_to: Option<&str>,
+    today: chrono::NaiveDate,
+) -> bool {
+    let from = date_from.and_then(parse_filter_date);
+    let to = date_to.and_then(parse_filter_date);
+    if from.is_none() && to.is_none() {
+        return true;
+    }
+    let Some(msg_date) = msg_time.and_then(|t| parse_wechat_msg_date(t, today)) else {
+        return false;
+    };
+    if let Some(f) = from {
+        if msg_date < f {
+            return false;
+        }
+    }
+    if let Some(t) = to {
+        if msg_date > t {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_private_or_special_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+                || a == 0
+                || a >= 224
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_special_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
+    }
+}
+
+fn validate_public_http_url(raw: &str) -> std::result::Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err("Only http:// and https:// URLs are allowed.".to_string());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Invalid URL authority.".to_string());
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err("Invalid IPv6 host.".to_string());
+        };
+        let h = &authority[1..end];
+        let p = authority[end + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|_| "Invalid port in URL.".to_string())?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+
+    let host_lower = host.to_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err(format!("Blocked private/local host '{}'.", host));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_private_or_special_ip(ip) {
+            return Err(format!("Blocked private/special IP '{}'.", ip));
+        }
+    }
+    Ok((host, port))
+}
+
+fn strip_html_to_text(html: &str, max_chars: usize) -> String {
+    static SCRIPT_STYLE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static TAG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ss_re = SCRIPT_STYLE_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>")
+            .unwrap()
+    });
+    let tag_re = TAG_RE.get_or_init(|| regex::Regex::new(r"(?s)<[^>]+>").unwrap());
+    let ws_re = WS_RE.get_or_init(|| regex::Regex::new(r"\s+").unwrap());
+
+    let no_script = ss_re.replace_all(html, " ");
+    let no_tags = tag_re.replace_all(&no_script, " ");
+    let decoded = no_tags
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let collapsed = ws_re.replace_all(decoded.trim(), " ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn fetch_public_webpage_text(url: &str) -> std::result::Result<String, String> {
+    use std::net::ToSocketAddrs;
+    let (host, port) = validate_public_http_url(url)?;
+    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {}: {}", host, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("No DNS records for {}", host));
+    }
+    for addr in &addrs {
+        if is_private_or_special_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked SSRF: '{}' resolved to private IP {}",
+                host,
+                addr.ip()
+            ));
+        }
+    }
+    // Pin the resolved public IP via curl --resolve to prevent DNS rebinding
+    let pinned_ip = addrs[0].ip();
+    let resolve_arg = match pinned_ip {
+        std::net::IpAddr::V6(v6) => format!("{}:{}:[{}]", host, port, v6),
+        std::net::IpAddr::V4(v4) => format!("{}:{}:{}", host, port, v4),
+    };
+    let output = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--proto",
+            "=http,https",
+            "--max-redirs",
+            "0",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "524288",
+            "--resolve",
+            &resolve_arg,
+            "-A",
+            "WeChat-MCP/1.0",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "HTTP fetch failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    Ok(strip_html_to_text(&body, 16_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_group_chat_info_drawer_lines() {
+        let lines: Vec<String> = vec![
+            "Alice",
+            "Bob",
+            "Charlie",
+            "Add",
+            "Group Name",
+            "Rust Devs",
+            "Group Notice",
+            "Weekly sync on Fridays at 10am",
+            "My Alias in Group",
+            "Andy",
+            "Mute Notifications",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let info = parse_chat_info_drawer_lines("Rust Devs (3)", &lines);
+        assert!(info.is_group);
+        assert_eq!(info.member_count, Some(3));
+        assert_eq!(info.members, vec!["Alice", "Bob", "Charlie"]);
+        assert_eq!(
+            info.group_notice.as_deref(),
+            Some("Weekly sync on Fridays at 10am")
+        );
+        assert_eq!(info.my_alias.as_deref(), Some("Andy"));
+    }
+
+    #[test]
+    fn parses_dm_chat_info_drawer_lines() {
+        let lines: Vec<String> = vec![
+            "WeChat ID: emily_wx",
+            "Remark",
+            "Emily Work",
+            "Region: San Francisco",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let info = parse_chat_info_drawer_lines("Emily", &lines);
+        assert!(!info.is_group);
+        assert_eq!(info.wechat_id.as_deref(), Some("emily_wx"));
+        assert_eq!(info.remark.as_deref(), Some("Emily Work"));
+        assert_eq!(info.region.as_deref(), Some("San Francisco"));
+    }
+
+    #[test]
+    fn filters_messages_by_date_range() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
+        assert!(message_matches_date_range(
+            Some("2026-05-08 14:20"),
+            Some("2026-05-01"),
+            Some("2026-05-09"),
+            today
+        ));
+        assert!(!message_matches_date_range(
+            Some("2026-04-28 09:00"),
+            Some("2026-05-01"),
+            Some("2026-05-09"),
+            today
+        ));
+        assert!(message_matches_date_range(
+            Some("Yesterday 18:30"),
+            Some("2026-05-09"),
+            Some("2026-05-09"),
+            today
+        ));
+        assert!(message_matches_date_range(
+            Some("11:45"),
+            Some("2026-05-10"),
+            Some("2026-05-10"),
+            today
+        ));
+        assert!(!message_matches_date_range(
+            None,
+            Some("2026-05-01"),
+            None,
+            today
+        ));
+    }
+
+    #[test]
+    fn blocks_ssrf_urls_in_read_chat_link() {
+        assert!(validate_public_http_url("http://127.0.0.1/admin").is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_public_http_url("http://10.0.0.1/").is_err());
+        assert!(validate_public_http_url("http://localhost:8765/health").is_err());
+        assert!(validate_public_http_url("file:///etc/passwd").is_err());
+        assert!(validate_public_http_url("https://example.com/article").is_ok());
+    }
+
+    #[test]
+    fn strips_html_to_text() {
+        let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; Welcome</h1><p>World</p></body></html>";
+        assert_eq!(strip_html_to_text(html, 100), "Hello & Welcome World");
+    }
 }

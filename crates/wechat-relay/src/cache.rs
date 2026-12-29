@@ -29,6 +29,7 @@ impl RelayCache {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS cached_chats (
                  pid INTEGER NOT NULL,
                  name TEXT NOT NULL,
@@ -164,19 +165,28 @@ impl RelayCache {
                  (pid, chat_name, dedup_key, sender, sender_name, text, msg_type, time, is_voice, voice_transcribed, voice_duration_sec, quoted_text, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
+            let mut batch_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for m in messages {
                 let sender_str = match m.sender {
                     MessageSender::SelfUser => "SELF",
                     MessageSender::Other => "OTHER",
                     MessageSender::System => "SYSTEM",
                 };
-                let dedup_key = format!(
+                let base_key = format!(
                     "{}|{}|{}|{}",
                     sender_str,
                     m.sender_name.as_deref().unwrap_or(""),
                     m.time.as_deref().unwrap_or(""),
                     m.text.trim()
                 );
+                let occ = batch_counts.entry(base_key.clone()).or_insert(0);
+                *occ += 1;
+                let dedup_key = if *occ == 1 {
+                    base_key
+                } else {
+                    format!("{}#{}", base_key, *occ)
+                };
                 let changed = stmt.execute(params![
                     pid,
                     chat_name,
@@ -199,6 +209,28 @@ impl RelayCache {
         }
         tx.commit()?;
         Ok(newly_added)
+    }
+
+    /// Prune older cached messages so each `(pid, chat_name)` retains at most `max_per_chat` most recent messages.
+    pub fn prune_old_messages(&self, max_per_chat: usize) -> rusqlite::Result<usize> {
+        if max_per_chat == 0 {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM cached_messages
+             WHERE id IN (
+                 SELECT id FROM (
+                     SELECT id, ROW_NUMBER() OVER (PARTITION BY pid, chat_name ORDER BY id DESC) AS rn
+                     FROM cached_messages
+                 )
+                 WHERE rn > ?1
+             )",
+            params![max_per_chat as i64],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn get_chats(&self, pid: Option<i32>) -> rusqlite::Result<Vec<ChatSession>> {
@@ -243,7 +275,10 @@ impl RelayCache {
                  ORDER BY id DESC
                  LIMIT ?3 OFFSET ?4",
             )?;
-            let rows = stmt.query_map(params![p, chat_name, limit as i64, offset as i64], map_msg_row)?;
+            let rows = stmt.query_map(
+                params![p, chat_name, limit as i64, offset as i64],
+                map_msg_row,
+            )?;
             for r in rows {
                 rows_vec.push(r?);
             }
@@ -255,7 +290,8 @@ impl RelayCache {
                  ORDER BY id DESC
                  LIMIT ?2 OFFSET ?3",
             )?;
-            let rows = stmt.query_map(params![chat_name, limit as i64, offset as i64], map_msg_row)?;
+            let rows =
+                stmt.query_map(params![chat_name, limit as i64, offset as i64], map_msg_row)?;
             for r in rows {
                 rows_vec.push(r?);
             }
@@ -295,7 +331,8 @@ impl RelayCache {
                      ORDER BY m.id DESC LIMIT ?3",
                 )
                 .and_then(|mut stmt| {
-                    let rows = stmt.query_map(params![p, fts_query, limit as i64], map_search_row)?;
+                    let rows =
+                        stmt.query_map(params![p, fts_query, limit as i64], map_search_row)?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()
                 })
             } else {
@@ -418,7 +455,8 @@ mod tests {
 
     #[test]
     fn sqlite_cache_upsert_dedup_and_search() {
-        let tmp = std::env::temp_dir().join(format!("wechat-cache-test-{}.db", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("wechat-cache-test-{}.db", uuid::Uuid::new_v4()));
         let cache = RelayCache::open(&tmp).unwrap();
 
         let chats = vec![ChatSession {
@@ -480,6 +518,52 @@ mod tests {
         let stats = cache.stats().unwrap();
         assert_eq!(stats.total_chats, 1);
         assert_eq!(stats.total_messages, 2);
+
+        // Repeated identical messages in the same batch should both be preserved
+        let repeated = vec![
+            ChatMessage {
+                sender: MessageSender::SelfUser,
+                sender_name: None,
+                text: "ok".into(),
+                msg_type: Some("text".into()),
+                time: Some("12:32".into()),
+                is_voice: Some(false),
+                voice_transcribed: Some(false),
+                voice_duration_sec: None,
+                quoted_text: None,
+                forwarded_messages: None,
+            },
+            ChatMessage {
+                sender: MessageSender::SelfUser,
+                sender_name: None,
+                text: "ok".into(),
+                msg_type: Some("text".into()),
+                time: Some("12:32".into()),
+                is_voice: Some(false),
+                voice_transcribed: Some(false),
+                voice_duration_sec: None,
+                quoted_text: None,
+                forwarded_messages: None,
+            },
+        ];
+        let added_rep = cache.upsert_messages(720, "Emily", &repeated).unwrap();
+        assert_eq!(added_rep.len(), 2);
+        // Re-upserting the same batch adds 0
+        assert_eq!(
+            cache
+                .upsert_messages(720, "Emily", &repeated)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Prune to keep only 2 most recent messages per chat
+        let pruned = cache.prune_old_messages(2).unwrap();
+        assert_eq!(pruned, 2);
+        assert_eq!(
+            cache.get_messages(Some(720), "Emily", 20, 0).unwrap().len(),
+            2
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }

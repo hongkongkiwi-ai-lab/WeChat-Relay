@@ -90,7 +90,10 @@ final class WeChatRelayClient: ObservableObject {
     @Published var chats: [ChatSession] = []
     @Published var activeChat: String? = nil
     @Published var messages: [ChatMessage] = []
+    @Published var messagesByChat: [String: [ChatMessage]] = [:]
     @Published var totalUnread: UInt32 = 0
+    @Published var isMultiSelectMode = false
+    @Published var selectedMessageIds: Set<String> = []
 
     @Published var contacts: [ContactEntry] = []
     @Published var friendRequests: [FriendRequest] = []
@@ -119,6 +122,7 @@ final class WeChatRelayClient: ObservableObject {
 
     private var wsTask: URLSessionWebSocketTask?
     private var heartbeatTask: Task<Void, Never>?
+    private var offlineSaveTask: Task<Void, Never>?
     private var pendingCallbacks: [String: CheckedContinuation<[String: Any], Never>] = [:]
     private var messageOffset: Int = 0
     private var reconnectDelaySeconds: UInt64 = 1
@@ -166,6 +170,7 @@ final class WeChatRelayClient: ObservableObject {
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 
         AvatarCache.shared.configure(relayURL: self.relayURL, token: self.token)
+        hydrateFromOfflineCache()
         requestNotificationPermission()
         startNetworkAndWakeObservers()
     }
@@ -736,6 +741,7 @@ final class WeChatRelayClient: ObservableObject {
                let parsed = try? JSONDecoder().decode([ChatSession].self, from: d),
                !parsed.isEmpty {
                 chats = parsed
+                scheduleOfflineCacheSave()
             }
             if let evTotal = (ev["total_unread"] as? UInt32) ?? (ev["total_unread"] as? Int).map({ UInt32(max(0, $0)) }) {
                 if let evPid { instanceUnreadCounts[evPid] = evTotal }
@@ -749,6 +755,8 @@ final class WeChatRelayClient: ObservableObject {
                let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d),
                !parsed.isEmpty {
                 messages = parsed
+                messagesByChat[snapChat] = parsed
+                scheduleOfflineCacheSave()
             }
             statusMessage = "Connected to \(hostName) (\(instances.count) WeChat instance\(instances.count == 1 ? "" : "s"))"
 
@@ -780,6 +788,7 @@ final class WeChatRelayClient: ObservableObject {
                let parsed = try? JSONDecoder().decode([ChatSession].self, from: d),
                !parsed.isEmpty {
                 chats = parsed
+                scheduleOfflineCacheSave()
             }
             if let evTotal {
                 totalUnread = evTotal
@@ -943,9 +952,7 @@ final class WeChatRelayClient: ObservableObject {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        applyAuthHeaders(to: &req)
         req.httpBody = data
         do {
             let (respData, resp) = try await session.data(for: req)
@@ -965,9 +972,7 @@ final class WeChatRelayClient: ObservableObject {
             URLQueryItem(name: "path", value: hostPath)
         ]) else { return nil }
         var req = URLRequest(url: url)
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        applyAuthHeaders(to: &req)
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
@@ -1021,9 +1026,7 @@ final class WeChatRelayClient: ObservableObject {
     private func cacheRequest(path: String, queryItems: [URLQueryItem] = []) async -> [String: Any]? {
         guard let url = buildURL(path: path, queryItems: queryItems) else { return nil }
         var req = URLRequest(url: url)
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        applyAuthHeaders(to: &req)
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
@@ -1094,6 +1097,9 @@ final class WeChatRelayClient: ObservableObject {
            let d = try? JSONSerialization.data(withJSONObject: raw),
            let parsed = try? JSONDecoder().decode([ChatSession].self, from: d) {
             chats = parsed
+            if !parsed.isEmpty {
+                scheduleOfflineCacheSave()
+            }
         }
         if let total = res["total_unread"] as? Int {
             totalUnread = UInt32(max(0, total))
@@ -1106,7 +1112,12 @@ final class WeChatRelayClient: ObservableObject {
         if activeChat != name { messages = [] }
         activeChat = name
         quotedMessage = nil
+        isMultiSelectMode = false
+        selectedMessageIds.removeAll()
         messageOffset = 0
+        if let cached = messagesByChat[name], !cached.isEmpty {
+            messages = cached
+        }
         sendSubscribe(pid: selectedPid, activeChat: name)
         // Instant SQLite cache hydration first, then live WeChat sync
         await loadCachedMessages(chatName: name)
@@ -1135,10 +1146,16 @@ final class WeChatRelayClient: ObservableObject {
                     let existingIds = Set(messages.map(\.id))
                     let uniqueOlder = parsed.filter { !existingIds.contains($0.id) }
                     messages = uniqueOlder + messages
+                    messagesByChat[chatName] = messages
+                    scheduleOfflineCacheSave()
                 }
             } else {
                 messageOffset = 0
                 messages = parsed
+                if !parsed.isEmpty {
+                    messagesByChat[chatName] = parsed
+                    scheduleOfflineCacheSave()
+                }
             }
         }
     }
@@ -1553,7 +1570,44 @@ extension WeChatRelayClient {
         relayURL = profile.relayURL
         token = profile.token
         tlsPinnedFingerprint = profile.tlsPinnedFingerprint
+        hydrateFromOfflineCache(forceReplace: true)
         connect(resetSeq: true)
+    }
+
+    func hydrateFromOfflineCache(forceReplace: Bool = false) {
+        guard let snapshot = OfflineDiskCache.shared.loadSnapshot(for: relayURL) else {
+            if forceReplace {
+                chats = []
+                messages = []
+                messagesByChat = [:]
+            }
+            return
+        }
+        if forceReplace || chats.isEmpty {
+            chats = snapshot.chats
+        }
+        if forceReplace || messagesByChat.isEmpty {
+            messagesByChat = snapshot.messagesByChat
+        }
+        if let current = activeChat, let cached = snapshot.messagesByChat[current], (forceReplace || messages.isEmpty) {
+            messages = cached
+        }
+    }
+
+    func scheduleOfflineCacheSave() {
+        offlineSaveTask?.cancel()
+        let urlSnapshot = relayURL
+        let chatsSnapshot = chats
+        let messagesSnapshot = messagesByChat
+        offlineSaveTask = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            OfflineDiskCache.shared.saveSnapshot(
+                profileURL: urlSnapshot,
+                chats: chatsSnapshot,
+                messagesByChat: messagesSnapshot
+            )
+        }
     }
 
     func deleteProfile(_ profile: RelayProfile) {

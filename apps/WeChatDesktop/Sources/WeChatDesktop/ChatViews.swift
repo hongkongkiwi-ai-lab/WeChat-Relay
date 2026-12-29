@@ -321,8 +321,6 @@ struct ChatDetailView: View {
     @State private var forwardSearch = ""
     @State private var forwardSelectedChats: Set<String> = []
     @State private var forwardManualInput = ""
-    @State private var isMultiSelectMode = false
-    @State private var selectedMessageIds: Set<String> = []
     @State private var lightboxImage: NSImage? = nil
     @State private var isDropTargeted = false
 
@@ -393,19 +391,19 @@ struct ChatDetailView: View {
                         }
                         Spacer()
                         Button {
-                            isMultiSelectMode.toggle()
-                            if !isMultiSelectMode { selectedMessageIds.removeAll() }
+                            client.isMultiSelectMode.toggle()
+                            if !client.isMultiSelectMode { client.selectedMessageIds.removeAll() }
                         } label: {
-                            Image(systemName: isMultiSelectMode ? "checkmark.circle.fill" : "checklist")
+                            Image(systemName: client.isMultiSelectMode ? "checkmark.circle.fill" : "checklist")
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(isMultiSelectMode ? WeChatTheme.green : .primary.opacity(0.65))
+                                .foregroundStyle(client.isMultiSelectMode ? WeChatTheme.green : .primary.opacity(0.65))
                                 .frame(width: 28, height: 28)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isMultiSelectMode ? "Exit selection" : "Select messages")
-                        .accessibilityAddTraits(isMultiSelectMode ? .isSelected : [])
-                        .help(isMultiSelectMode ? "Exit Multi-Select" : "Select Messages")
+                        .accessibilityLabel(client.isMultiSelectMode ? "Exit selection" : "Select messages")
+                        .accessibilityAddTraits(client.isMultiSelectMode ? .isSelected : [])
+                        .help(client.isMultiSelectMode ? "Exit Multi-Select" : "Select Messages")
 
                         Button {
                             showInfoDrawer.toggle()
@@ -475,14 +473,14 @@ struct ChatDetailView: View {
                     }
 
                     // Multi-Select Batch Action Bar
-                    if isMultiSelectMode {
+                    if client.isMultiSelectMode {
                         HStack(spacing: 8) {
-                            Text("\(selectedMessageIds.count) selected")
+                            Text("\(client.selectedMessageIds.count) selected")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button {
-                                let chosen = client.messages.filter { selectedMessageIds.contains($0.id) }
+                                let chosen = client.messages.filter { client.selectedMessageIds.contains($0.id) }
                                 guard !chosen.isEmpty else { return }
                                 forwardTargetMessages = chosen
                                 forwardSelectedChats = []
@@ -496,7 +494,7 @@ struct ChatDetailView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(WeChatTheme.chatSelection)
                             .controlSize(.small)
-                            .disabled(selectedMessageIds.isEmpty)
+                            .disabled(client.selectedMessageIds.isEmpty)
 
                             Button(role: .destructive) {
                                 confirmingDeletion = true
@@ -506,24 +504,24 @@ struct ChatDetailView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(selectedMessageIds.isEmpty)
+                            .disabled(client.selectedMessageIds.isEmpty)
 
                             Button("Cancel") {
-                                selectedMessageIds.removeAll()
-                                isMultiSelectMode = false
+                                client.selectedMessageIds.removeAll()
+                                client.isMultiSelectMode = false
                             }
                             .buttonStyle(.borderless)
                             .font(.system(size: 12))
                         }
                         .confirmationDialog("Delete selected messages?", isPresented: $confirmingDeletion) {
-                            Button("Delete \(selectedMessageIds.count) Messages", role: .destructive) {
-                                let chosen = client.messages.filter { selectedMessageIds.contains($0.id) }
+                            Button("Delete \(client.selectedMessageIds.count) Messages", role: .destructive) {
+                                let chosen = client.messages.filter { client.selectedMessageIds.contains($0.id) }
                                 Task {
                                     for m in chosen {
                                         await client.deleteMessage(m)
                                     }
-                                    selectedMessageIds.removeAll()
-                                    isMultiSelectMode = false
+                                    client.selectedMessageIds.removeAll()
+                                    client.isMultiSelectMode = false
                                 }
                             }
                         }
@@ -538,9 +536,9 @@ struct ChatDetailView: View {
             }
         }
         .onExitCommand {
-            if isMultiSelectMode {
-                isMultiSelectMode = false
-                selectedMessageIds.removeAll()
+            if client.isMultiSelectMode {
+                client.isMultiSelectMode = false
+                client.selectedMessageIds.removeAll()
             } else {
                 client.quotedMessage = nil
             }
@@ -551,8 +549,8 @@ struct ChatDetailView: View {
             deletingMessage = nil
             confirmingDeletion = false
             showChatHistoryPopover = false
-            isMultiSelectMode = false
-            selectedMessageIds.removeAll()
+            client.isMultiSelectMode = false
+            client.selectedMessageIds.removeAll()
             if let oldChat {
                 client.setDraft(draftText, for: oldChat)
             }
@@ -671,8 +669,8 @@ struct ChatDetailView: View {
                         let msgs = forwardTargetMessages
                         showForwardSheet = false
                         forwardTargetMessages = []
-                        selectedMessageIds.removeAll()
-                        isMultiSelectMode = false
+                        client.selectedMessageIds.removeAll()
+                        client.isMultiSelectMode = false
                         Task {
                             for m in msgs {
                                 await client.forwardMessage(m, toChats: targets)
@@ -1012,18 +1010,18 @@ struct ChatDetailView: View {
             client: client,
             audioPlayer: audioPlayer,
             showTime: showTime,
-            isSelectMode: isMultiSelectMode,
-            isSelected: selectedMessageIds.contains(msg.id),
+            isSelectMode: client.isMultiSelectMode,
+            isSelected: client.selectedMessageIds.contains(msg.id),
             onToggleSelect: {
-                if selectedMessageIds.contains(msg.id) {
-                    selectedMessageIds.remove(msg.id)
+                if client.selectedMessageIds.contains(msg.id) {
+                    client.selectedMessageIds.remove(msg.id)
                 } else {
-                    selectedMessageIds.insert(msg.id)
+                    client.selectedMessageIds.insert(msg.id)
                 }
             },
             onEnterSelectMode: {
-                isMultiSelectMode = true
-                selectedMessageIds.insert(msg.id)
+                client.isMultiSelectMode = true
+                client.selectedMessageIds.insert(msg.id)
             },
             onQuote: { client.quotedMessage = msg },
             onForward: {

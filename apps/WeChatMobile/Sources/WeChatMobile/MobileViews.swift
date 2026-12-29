@@ -1,13 +1,43 @@
 import SwiftUI
 import PhotosUI
 import AVFoundation
+import UniformTypeIdentifiers
 
-// MARK: - Root Adaptive Navigation (WhatsApp / WeChat iOS & iPadOS)
+// MARK: - Root Adaptive Navigation (iPadOS NavigationSplitView + iPhone TabView + Biometric Lock)
 
 public struct MobileRootView: View {
-    @ObservedObject var manager: RelayAccountManager
+    @ObservedObject public var manager: RelayAccountManager
+    @StateObject private var lockManager = MobileAppLockManager()
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var selectedTab: Int = 2 // Chats default (like WhatsApp)
     @State private var showAccountSwitcher = false
+
+    // iPad NavigationSplitView state
+    public enum SidebarSection: String, CaseIterable, Identifiable {
+        case chats = "Chats"
+        case updates = "Updates"
+        case contacts = "Contacts"
+        case favorites = "Favorites"
+        case search = "Search"
+        case settings = "Settings"
+
+        public var id: String { rawValue }
+        public var icon: String {
+            switch self {
+            case .chats: return "message.fill"
+            case .updates: return "circle.dashed.inset.filled"
+            case .contacts: return "person.2.fill"
+            case .favorites: return "star.square.on.square"
+            case .search: return "magnifyingglass"
+            case .settings: return "gearshape.fill"
+            }
+        }
+    }
+
+    @State private var sidebarSection: SidebarSection? = .chats
+    @State private var splitSelectedChat: String? = nil
 
     public init(manager: RelayAccountManager) {
         self.manager = manager
@@ -15,21 +45,59 @@ public struct MobileRootView: View {
 
     public var body: some View {
         let client = manager.activeClient
+
+        ZStack {
+            Group {
+                if horizontalSizeClass == .regular {
+                    iPadSplitView(client: client)
+                } else {
+                    iPhoneTabView(client: client)
+                }
+            }
+            .tint(MobileTheme.green)
+            .sheet(isPresented: $showAccountSwitcher) {
+                AccountSwitcherSheet(manager: manager)
+            }
+            .onOpenURL { url in
+                _ = manager.handleDeepLink(url)
+            }
+
+            if lockManager.isLocked {
+                lockOverlayView
+                    .transition(.opacity)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .background:
+                lockManager.lockIfEnabled()
+            case .active:
+                if lockManager.isLocked {
+                    Task { await lockManager.authenticate() }
+                }
+            default:
+                break
+            }
+        }
+        .task {
+            if lockManager.isLocked {
+                await lockManager.authenticate()
+            }
+        }
+    }
+
+    private func iPhoneTabView(client: MobileRelayClient) -> some View {
         TabView(selection: $selectedTab) {
             NavigationStack {
                 MobileMomentsView(client: client)
             }
-            .tabItem {
-                Label("Updates", systemImage: "circle.dashed.inset.filled")
-            }
+            .tabItem { Label("Updates", systemImage: "circle.dashed.inset.filled") }
             .tag(0)
 
             NavigationStack {
                 MobileContactsView(client: client)
             }
-            .tabItem {
-                Label("Contacts", systemImage: "person.2.fill")
-            }
+            .tabItem { Label("Contacts", systemImage: "person.2.fill") }
             .badge(client.friendRequests.count)
             .tag(1)
 
@@ -37,49 +105,129 @@ public struct MobileRootView: View {
                 MobileChatsListView(
                     manager: manager,
                     client: client,
-                    showAccountSwitcher: $showAccountSwitcher
+                    showAccountSwitcher: $showAccountSwitcher,
+                    selectedChatBinding: nil
                 )
             }
-            .tabItem {
-                Label("Chats", systemImage: "message.fill")
-            }
+            .tabItem { Label("Chats", systemImage: "message.fill") }
             .badge(Int(manager.totalUnreadAcrossAllAccounts))
             .tag(2)
 
             NavigationStack {
                 MobileSearchView(client: client)
             }
-            .tabItem {
-                Label("Search", systemImage: "magnifyingglass")
-            }
+            .tabItem { Label("Search", systemImage: "magnifyingglass") }
             .tag(3)
 
             NavigationStack {
-                MobileSettingsView(manager: manager, client: client)
+                MobileSettingsView(manager: manager, client: client, lockManager: lockManager)
             }
-            .tabItem {
-                Label("Settings", systemImage: "gearshape.fill")
-            }
+            .tabItem { Label("Settings", systemImage: "gearshape.fill") }
             .tag(4)
         }
-        .tint(MobileTheme.green)
-        .sheet(isPresented: $showAccountSwitcher) {
-            AccountSwitcherSheet(manager: manager)
+    }
+
+    private func iPadSplitView(client: MobileRelayClient) -> some View {
+        NavigationSplitView {
+            List(SidebarSection.allCases, selection: $sidebarSection) { section in
+                NavigationLink(value: section) {
+                    Label(section.rawValue, systemImage: section.icon)
+                }
+                .badge(
+                    section == .chats
+                        ? Int(manager.totalUnreadAcrossAllAccounts)
+                        : (section == .contacts ? client.friendRequests.count : 0)
+                )
+            }
+            .navigationTitle(client.account.name)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showAccountSwitcher = true
+                    } label: {
+                        Image(systemName: "arrow.left.arrow.right.circle")
+                    }
+                }
+            }
+        } content: {
+            switch sidebarSection ?? .chats {
+            case .chats:
+                MobileChatsListView(
+                    manager: manager,
+                    client: client,
+                    showAccountSwitcher: $showAccountSwitcher,
+                    selectedChatBinding: $splitSelectedChat
+                )
+            case .updates:
+                MobileMomentsView(client: client)
+            case .contacts:
+                MobileContactsView(client: client, selectedChatBinding: $splitSelectedChat)
+            case .favorites:
+                MobileFavoritesView(client: client)
+            case .search:
+                MobileSearchView(client: client, selectedChatBinding: $splitSelectedChat)
+            case .settings:
+                MobileSettingsView(manager: manager, client: client, lockManager: lockManager)
+            }
+        } detail: {
+            if let chatName = splitSelectedChat {
+                MobileChatDetailView(client: client, chatName: chatName)
+                    .id("\(client.id.uuidString)-\(chatName)")
+            } else {
+                ContentUnavailableView(
+                    "Select a Chat",
+                    systemImage: "message.fill",
+                    description: Text("Choose a conversation from the list to view and reply.")
+                )
+            }
         }
-        .onOpenURL { url in
-            _ = manager.handleDeepLink(url)
+    }
+
+    private var lockOverlayView: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea()
+            VStack(spacing: 20) {
+                Image(systemName: lockManager.biometryIcon)
+                    .font(.system(size: 56))
+                    .foregroundStyle(MobileTheme.green)
+                Text("WeChat Relay Locked")
+                    .font(.title2.weight(.semibold))
+                Text("Unlock with \(lockManager.biometryLabel) to continue.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if let err = lockManager.authError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(MobileTheme.badgeRed)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
+                Button {
+                    Task { await lockManager.authenticate() }
+                } label: {
+                    Label("Unlock with \(lockManager.biometryLabel)", systemImage: lockManager.biometryIcon)
+                        .font(.headline)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MobileTheme.green)
+            }
+            .padding()
         }
     }
 }
 
 // MARK: - Account Switcher Pill & Sheet (Multi-Account / Multi-Relay)
 
-struct AccountSwitcherSheet: View {
+public struct AccountSwitcherSheet: View {
     @ObservedObject var manager: RelayAccountManager
     @Environment(\.dismiss) private var dismiss
     @State private var showAddAccount = false
 
-    var body: some View {
+    public var body: some View {
         NavigationStack {
             List {
                 Section("Connected Relay Accounts (\(manager.accounts.count))") {
@@ -96,35 +244,27 @@ struct AccountSwitcherSheet: View {
                                     .frame(width: 10, height: 10)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack {
-                                        Text(acc.name)
-                                            .font(.headline)
-                                            .foregroundStyle(.primary)
+                                        Text(acc.name).font(.headline).foregroundStyle(.primary)
                                         Text(acc.serviceLabel)
                                             .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
                                             .background(MobileTheme.green.opacity(0.14))
                                             .foregroundStyle(MobileTheme.green)
                                             .clipShape(Capsule())
                                     }
-                                    Text(acc.relayURL)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    Text(acc.relayURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
                                 if let unread = c?.totalUnread, unread > 0 {
                                     Text("\(unread)")
                                         .font(.caption.bold())
                                         .foregroundStyle(.white)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
+                                        .padding(.horizontal, 7).padding(.vertical, 2)
                                         .background(MobileTheme.green)
                                         .clipShape(Capsule())
                                 }
                                 if isActive {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(MobileTheme.green)
+                                    Image(systemName: "checkmark").foregroundStyle(MobileTheme.green)
                                 }
                             }
                         }
@@ -138,15 +278,9 @@ struct AccountSwitcherSheet: View {
             }
             .navigationTitle("Switch Account")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        showAddAccount = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
+                    Button { showAddAccount = true } label: { Image(systemName: "plus") }
                 }
             }
             .sheet(isPresented: $showAddAccount) {
@@ -156,25 +290,75 @@ struct AccountSwitcherSheet: View {
     }
 }
 
-struct AddEditRelayAccountSheet: View {
+public struct AddEditRelayAccountSheet: View {
     @ObservedObject var manager: RelayAccountManager
     let existing: RelayAccount?
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var bonjourBrowser = MobileBonjourBrowser()
 
     @State private var name: String = ""
     @State private var serviceLabel: String = "WhatsApp / WeChat Relay"
     @State private var relayURL: String = "https://"
     @State private var token: String = ""
     @State private var tlsPin: String = ""
+    @State private var showQRScanner = false
+    @State private var scanFeedback: String? = nil
 
-    var body: some View {
+    public var body: some View {
         NavigationStack {
             Form {
+                Section("Quick Pairing") {
+                    Button {
+                        showQRScanner = true
+                    } label: {
+                        Label("Scan Pairing QR Code", systemImage: "qrcode.viewfinder")
+                    }
+                    if let feedback = scanFeedback {
+                        Text(feedback).font(.caption).foregroundStyle(MobileTheme.green)
+                    }
+                }
+
+                Section {
+                    if bonjourBrowser.discoveredRelays.isEmpty {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("Searching LAN for `_wechat-relay._tcp`...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(bonjourBrowser.discoveredRelays) { relay in
+                            Button {
+                                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    name = relay.name
+                                }
+                                relayURL = relay.urlString
+                                scanFeedback = "Filled LAN relay: \(relay.urlString)"
+                            } label: {
+                                HStack {
+                                    Image(systemName: "bonjour")
+                                        .foregroundStyle(MobileTheme.green)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(relay.name).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                                        Text(relay.urlString).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("Use")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(MobileTheme.green)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Discovered on LAN (Bonjour)")
+                }
+
                 Section("Account Identity") {
                     TextField("Account Name (e.g. HK Personal Mac)", text: $name)
                     TextField("Label (e.g. WhatsApp Relay, WeChat Work)", text: $serviceLabel)
                 }
-                Section("Remote Relay Endpoint (VPN-less HTTPS/WSS)") {
+                Section("Remote Relay Endpoint (VPN-Less HTTPS/WSS)") {
                     TextField("https://relay.yourdomain.com", text: $relayURL)
                         .autocorrectionDisabled()
                         #if os(iOS)
@@ -189,7 +373,7 @@ struct AddEditRelayAccountSheet: View {
                         #endif
                 }
                 Section {
-                    Text("Tip: Run `wechat-relay --tls --token ...` or `scripts/start-tunnel.sh` on your overseas Mac. Connects over standard HTTPS port 443 without needing a VPN.")
+                    Text("Tip: Run `scripts/start-tunnel.sh` on your overseas Mac — connects over standard HTTPS port 443 without needing a VPN.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -203,11 +387,30 @@ struct AddEditRelayAccountSheet: View {
                     token = e.token
                     tlsPin = e.tlsPinnedFingerprint
                 }
+                bonjourBrowser.startBrowsing()
+            }
+            .onDisappear {
+                bonjourBrowser.stopBrowsing()
+            }
+            .sheet(isPresented: $showQRScanner) {
+                MobileQRScannerSheet { code in
+                    if let parsed = RelayAccountManager.parsePairingURI(code) {
+                        name = parsed.name
+                        serviceLabel = parsed.service
+                        relayURL = parsed.url
+                        token = parsed.token
+                        tlsPin = parsed.fp
+                        scanFeedback = "Paired from QR: \(parsed.name)"
+                    } else if code.hasPrefix("http://") || code.hasPrefix("https://") {
+                        relayURL = code
+                        scanFeedback = "Filled URL from QR"
+                    } else {
+                        scanFeedback = "Unrecognized QR format"
+                    }
+                }
             }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -235,10 +438,11 @@ struct AddEditRelayAccountSheet: View {
 
 // MARK: - WhatsApp-Style Chats List
 
-struct MobileChatsListView: View {
+public struct MobileChatsListView: View {
     @ObservedObject var manager: RelayAccountManager
     @ObservedObject var client: MobileRelayClient
     @Binding var showAccountSwitcher: Bool
+    var selectedChatBinding: Binding<String?>?
 
     @State private var searchText: String = ""
     @State private var filter: Int = 0 // 0 = All, 1 = Unread, 2 = Groups
@@ -259,7 +463,14 @@ struct MobileChatsListView: View {
         return pinned + regular
     }
 
-    var body: some View {
+    private var parsedGroupMembers: [String] {
+        newGroupMembers
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public var body: some View {
         VStack(spacing: 0) {
             // WhatsApp-style Filter Chips (All / Unread / Groups)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -271,7 +482,7 @@ struct MobileChatsListView: View {
                         Menu {
                             Button("Auto (Frontmost)") { client.selectedPid = nil; client.connect() }
                             ForEach(client.instances) { inst in
-                                Button("PID \(inst.pid) — \(inst.active_chat ?? inst.title)") {
+                                Button("PID \(inst.pid) · \(inst.active_chat ?? inst.title)") {
                                     client.selectedPid = inst.pid
                                     client.connect()
                                 }
@@ -282,20 +493,29 @@ struct MobileChatsListView: View {
                                 Text(client.selectedPid.map { "PID \($0)" } ?? "All PIDs")
                             }
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
                             .background(MobileTheme.subtleSurface)
                             .clipShape(Capsule())
                         }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 16).padding(.vertical, 8)
             }
 
             List(filteredChats) { chat in
-                NavigationLink(value: chat) {
-                    MobileChatRow(client: client, chat: chat)
+                Group {
+                    if let binding = selectedChatBinding {
+                        Button {
+                            binding.wrappedValue = chat.name
+                        } label: {
+                            MobileChatRow(client: client, chat: chat)
+                        }
+                        .listRowBackground(binding.wrappedValue == chat.name ? MobileTheme.green.opacity(0.12) : nil)
+                    } else {
+                        NavigationLink(value: chat) {
+                            MobileChatRow(client: client, chat: chat)
+                        }
+                    }
                 }
                 .swipeActions(edge: .leading) {
                     Button {
@@ -308,8 +528,7 @@ struct MobileChatsListView: View {
                         }
                     } label: {
                         Label(chat.unread ? "Read" : "Unread", systemImage: "envelope.badge")
-                    }
-                    .tint(MobileTheme.linkBlue)
+                    }.tint(MobileTheme.linkBlue)
 
                     Button {
                         Task {
@@ -321,8 +540,7 @@ struct MobileChatsListView: View {
                         }
                     } label: {
                         Label(chat.pinned ? "Unpin" : "Pin", systemImage: "pin.fill")
-                    }
-                    .tint(.gray)
+                    }.tint(.gray)
                 }
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
@@ -336,7 +554,6 @@ struct MobileChatsListView: View {
                     } label: {
                         Label("Archive", systemImage: "archivebox.fill")
                     }
-
                     Button {
                         Task {
                             _ = await client.invoke(tool: "manage_chat_session", args: [
@@ -347,8 +564,7 @@ struct MobileChatsListView: View {
                         }
                     } label: {
                         Label(chat.muted ? "Unmute" : "Mute", systemImage: "bell.slash.fill")
-                    }
-                    .tint(.orange)
+                    }.tint(.orange)
                 }
             }
             .listStyle(.plain)
@@ -373,47 +589,43 @@ struct MobileChatsListView: View {
                         Text(client.account.name)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2)
+                        Image(systemName: "chevron.down").font(.caption2)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(MobileTheme.subtleSurface)
                     .clipShape(Capsule())
                 }
             }
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showNewGroup = true
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                }
+                Button { showNewGroup = true } label: { Image(systemName: "square.and.pencil") }
             }
         }
         .sheet(isPresented: $showNewGroup) {
             NavigationStack {
                 Form {
                     TextField("Group Name (optional)", text: $newGroupName)
-                    TextField("Members (comma-separated)", text: $newGroupMembers)
+                    TextField("Members (comma-separated, at least 2)", text: $newGroupMembers)
+                    if parsedGroupMembers.count < 2 {
+                        Text("Enter at least 2 member names separated by commas.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .navigationTitle("New Group")
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { showNewGroup = false }
-                    }
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showNewGroup = false } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Create") {
-                            let members = newGroupMembers.split(separator: ",")
-                                .map { $0.trimmingCharacters(in: .whitespaces) }
-                                .filter { !$0.isEmpty }
+                            let members = parsedGroupMembers
+                            let gName = newGroupName
+                            showNewGroup = false
+                            newGroupName = ""
+                            newGroupMembers = ""
                             Task {
-                                var args: [String: Any] = ["members": members, "confirm": true]
-                                if !newGroupName.isEmpty { args["group_name"] = newGroupName }
-                                _ = await client.invoke(tool: "create_group_chat", args: args)
-                                showNewGroup = false
-                                await client.refreshChats()
+                                _ = await client.createGroupChat(name: gName, members: members)
                             }
                         }
+                        .disabled(parsedGroupMembers.count < 2)
                     }
                 }
             }
@@ -429,8 +641,7 @@ struct FilterChip: View {
         Button(action: action) {
             Text(title)
                 .font(.subheadline.weight(.medium))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 14).padding(.vertical, 6)
                 .background(active ? MobileTheme.green.opacity(0.18) : MobileTheme.subtleSurface)
                 .foregroundStyle(active ? MobileTheme.green : .secondary)
                 .clipShape(Capsule())
@@ -449,7 +660,7 @@ struct MobileAvatarView: View {
             Color(red: 0.22, green: 0.52, blue: 0.84),
             Color(red: 0.85, green: 0.45, blue: 0.28),
             Color(red: 0.55, green: 0.38, blue: 0.78),
-            Color(red: 0.28, green: 0.68, blue: 0.42)
+            Color(red: 0.26, green: 0.68, blue: 0.42)
         ]
         var h = 0
         for u in name.unicodeScalars { h = (h &* 31) &+ Int(u.value) }
@@ -459,9 +670,7 @@ struct MobileAvatarView: View {
     var body: some View {
         Group {
             if let img = client.cachedAvatars[name] {
-                Image(platformImage: img)
-                    .resizable()
-                    .scaledToFill()
+                Image(platformImage: img).resizable().scaledToFill()
             } else {
                 ZStack {
                     color
@@ -485,11 +694,11 @@ struct MobileChatRow: View {
         let localDraft = client.draft(for: chat.name)
         HStack(spacing: 12) {
             MobileAvatarView(client: client, name: chat.name, size: 50)
-
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(chat.name)
                         .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer()
                     if let t = chat.time {
@@ -517,22 +726,17 @@ struct MobileChatRow: View {
                     }
                     Spacer()
                     if chat.pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
                     }
                     if chat.muted {
-                        Image(systemName: "bell.slash.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "bell.slash.fill").font(.caption2).foregroundStyle(.secondary)
                     }
                     if chat.unread {
                         let cnt = chat.unread_count ?? 1
                         Text(cnt > 99 ? "99+" : "\(cnt)")
                             .font(.caption2.bold())
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(chat.muted ? Color.gray : MobileTheme.green)
                             .clipShape(Capsule())
                     }
@@ -543,19 +747,43 @@ struct MobileChatRow: View {
     }
 }
 
-// MARK: - WhatsApp-Style Chat Detail View
+// MARK: - WhatsApp-Style Chat Detail View (Voice, Media, File Picker, Mentions, Retry/Dismiss)
 
-struct MobileChatDetailView: View {
+public struct MobileChatDetailView: View {
     @ObservedObject var client: MobileRelayClient
     let chatName: String
 
+    @StateObject private var voiceRecorder = MobileVoiceRecorder()
+    @StateObject private var audioPlayer = MobileAudioPlayer()
+
     @State private var draftText: String = ""
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
+    @State private var showFileImporter = false
     @State private var showForwardAlert = false
     @State private var forwardTarget = ""
     @State private var messageToForward: MobileChatMessage? = nil
+    @State private var showChatInfo = false
+    @State private var showMentionBar = false
+    @State private var pendingMentionUsers: [String] = []
+    @State private var pendingMentionAll: Bool = false
+    @State private var lightboxImage: PlatformImage? = nil
+    @State private var lightboxURL: URL? = nil
+    @State private var showLightbox = false
 
-    var body: some View {
+    private var mentionCandidates: [String] {
+        var set = Set<String>()
+        if let members = client.chatInfo?.members {
+            for m in members where !m.isEmpty { set.insert(m) }
+        }
+        for msg in client.messages {
+            if let s = msg.sender_name, !s.isEmpty, !msg.isSelf {
+                set.insert(s)
+            }
+        }
+        return Array(set).sorted()
+    }
+
+    public var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -568,32 +796,68 @@ struct MobileChatDetailView: View {
                         .padding(.top, 8)
 
                         ForEach(client.messages) { msg in
-                            MobileMessageBubble(client: client, msg: msg, onForward: {
-                                messageToForward = msg
-                                showForwardAlert = true
-                            })
+                            MobileMessageBubble(
+                                client: client,
+                                chatName: chatName,
+                                msg: msg,
+                                audioPlayer: audioPlayer,
+                                onForward: {
+                                    messageToForward = msg
+                                    showForwardAlert = true
+                                },
+                                onOpenLightbox: { img, url in
+                                    lightboxImage = img
+                                    lightboxURL = url
+                                    showLightbox = true
+                                }
+                            )
                             .id(msg.id)
                         }
 
+                        // Optimistic / Failed Pending Messages with Retry & Dismiss
                         ForEach(client.pendingMessages.filter { $0.chatName == chatName }) { pending in
                             HStack {
-                                Spacer(minLength: 60)
-                                VStack(alignment: .trailing, spacing: 3) {
+                                Spacer(minLength: 48)
+                                VStack(alignment: .trailing, spacing: 4) {
                                     Text(pending.text)
-                                        .font(.body)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
+                                        .padding(.horizontal, 12).padding(.vertical, 8)
                                         .background(MobileTheme.selfBubble.opacity(0.85))
                                         .clipShape(RoundedRectangle(cornerRadius: 16))
-                                    HStack(spacing: 4) {
-                                        switch pending.state {
-                                        case .sending:
+                                    switch pending.state {
+                                    case .sending:
+                                        HStack(spacing: 6) {
                                             ProgressView().scaleEffect(0.6)
                                             Text("Sending...").font(.caption2).foregroundStyle(.secondary)
-                                        case .sent:
-                                            Image(systemName: "checkmark").font(.caption2).foregroundStyle(.secondary)
-                                        case .failed(let err):
-                                            Text(err).font(.caption2).foregroundStyle(MobileTheme.badgeRed)
+                                            Button {
+                                                client.dismissPendingMessage(pending)
+                                            } label: {
+                                                Image(systemName: "xmark.circle")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    case .sent:
+                                        Image(systemName: "checkmark").font(.caption2).foregroundStyle(.secondary)
+                                    case .failed(let err):
+                                        HStack(spacing: 8) {
+                                            Text(err)
+                                                .font(.caption2)
+                                                .foregroundStyle(MobileTheme.badgeRed)
+                                                .lineLimit(1)
+                                            Button {
+                                                Task { await client.retryPendingMessage(pending) }
+                                            } label: {
+                                                Label("Retry", systemImage: "arrow.clockwise")
+                                                    .font(.caption2.weight(.semibold))
+                                            }
+                                            .foregroundStyle(MobileTheme.green)
+                                            Button {
+                                                client.dismissPendingMessage(pending)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
                                         }
                                     }
                                 }
@@ -620,71 +884,214 @@ struct MobileChatDetailView: View {
                         Text(q.sender_name ?? (q.isSelf ? "You" : chatName))
                             .font(.caption.bold())
                             .foregroundStyle(MobileTheme.green)
-                        Text(q.text)
-                            .font(.caption)
-                            .lineLimit(1)
-                            .foregroundStyle(.secondary)
+                        Text(q.text).font(.caption).lineLimit(1).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button { client.quotedMessage = nil } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(MobileTheme.surface)
             }
 
-            // WhatsApp-style Composer Bar
-            HStack(spacing: 10) {
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    Image(systemName: "plus")
-                        .font(.title3)
-                        .foregroundStyle(MobileTheme.green)
-                }
-                .onChange(of: selectedPhotoItem) { _, newItem in
-                    guard let item = newItem else { return }
-                    Task {
-                        if let data = try? await item.loadTransferable(type: Data.self),
-                           let remotePath = await client.uploadMedia(data: data, filename: "photo_\(Int(Date().timeIntervalSince1970)).jpg") {
-                            await client.sendMessage(text: "", filePaths: [remotePath])
+            // @Mention Quick-Insert Bar
+            if showMentionBar || draftText.hasSuffix("@") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button {
+                            pendingMentionAll = true
+                            if !draftText.hasSuffix("@") { draftText += "@" }
+                            draftText += "All "
+                            showMentionBar = false
+                        } label: {
+                            Text("@All")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(MobileTheme.green.opacity(0.18))
+                                .foregroundStyle(MobileTheme.green)
+                                .clipShape(Capsule())
                         }
-                        selectedPhotoItem = nil
+                        ForEach(mentionCandidates, id: \.self) { member in
+                            Button {
+                                if !pendingMentionUsers.contains(member) {
+                                    pendingMentionUsers.append(member)
+                                }
+                                if !draftText.hasSuffix("@") { draftText += "@" }
+                                draftText += "\(member) "
+                                showMentionBar = false
+                            } label: {
+                                Text("@\(member)")
+                                    .font(.caption)
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(MobileTheme.subtleSurface)
+                                    .foregroundStyle(.primary)
+                                    .clipShape(Capsule())
+                            }
+                        }
                     }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
                 }
-
-                TextField("Message", text: $draftText, axis: .vertical)
-                    .lineLimit(1...5)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(MobileTheme.subtleSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: 20))
-                    .onChange(of: draftText) { _, val in
-                        client.setDraft(val, for: chatName)
-                    }
-
-                Button {
-                    let txt = draftText
-                    draftText = ""
-                    Task { await client.sendMessage(text: txt) }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : MobileTheme.green)
-                }
-                .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .background(MobileTheme.surface)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(MobileTheme.surface)
+
+            // Active Voice Recording Bar OR Standard Composer Bar
+            if voiceRecorder.isRecording {
+                HStack(spacing: 12) {
+                    Button(role: .destructive) {
+                        voiceRecorder.cancelRecording()
+                    } label: {
+                        Image(systemName: "trash.fill")
+                            .font(.title3)
+                            .foregroundStyle(MobileTheme.badgeRed)
+                    }
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(MobileTheme.badgeRed)
+                            .frame(width: 10, height: 10)
+                        Text(String(format: "Recording %02d:%02d", voiceRecorder.recordingSeconds / 60, voiceRecorder.recordingSeconds % 60))
+                            .font(.subheadline.monospacedDigit())
+                    }
+                    Spacer()
+                    Button {
+                        if let fileURL = voiceRecorder.stopRecording() {
+                            Task {
+                                if let data = try? Data(contentsOf: fileURL),
+                                   let remotePath = await client.uploadMedia(data: data, filename: fileURL.lastPathComponent) {
+                                    await client.sendMessage(text: "", filePaths: [remotePath])
+                                }
+                                try? FileManager.default.removeItem(at: fileURL)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(MobileTheme.green)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(MobileTheme.surface)
+            } else {
+                HStack(spacing: 8) {
+                    PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.title3)
+                            .foregroundStyle(MobileTheme.green)
+                    }
+                    .onChange(of: selectedPhotoItem) { _, newItem in
+                        guard let item = newItem else { return }
+                        Task {
+                            if let data = try? await item.loadTransferable(type: Data.self),
+                               let remotePath = await client.uploadMedia(data: data, filename: "photo_\(Int(Date().timeIntervalSince1970)).jpg") {
+                                await client.sendMessage(text: "", filePaths: [remotePath])
+                            }
+                            selectedPhotoItem = nil
+                        }
+                    }
+
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Image(systemName: "paperclip")
+                            .font(.title3)
+                            .foregroundStyle(MobileTheme.green)
+                    }
+
+                    Button {
+                        showMentionBar.toggle()
+                    } label: {
+                        Image(systemName: "at")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(showMentionBar ? MobileTheme.green : .secondary)
+                    }
+
+                    TextField("Message", text: $draftText, axis: .vertical)
+                        .lineLimit(1...5)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(MobileTheme.subtleSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .onChange(of: draftText) { _, val in
+                            client.setDraft(val, for: chatName)
+                        }
+
+                    if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            voiceRecorder.startRecording()
+                        } label: {
+                            Image(systemName: "mic.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(MobileTheme.green)
+                        }
+                    } else {
+                        Button {
+                            let txt = draftText
+                            let mentions = pendingMentionUsers
+                            let mentionAll = pendingMentionAll
+                            draftText = ""
+                            pendingMentionUsers = []
+                            pendingMentionAll = false
+                            showMentionBar = false
+                            Task {
+                                await client.sendMessage(
+                                    text: txt,
+                                    mentionUsers: mentions,
+                                    mentionAll: mentionAll
+                                )
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(MobileTheme.green)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(MobileTheme.surface)
+            }
         }
         .navigationTitle(chatName)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showChatInfo = true
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+            }
+        }
         .task {
             draftText = client.draft(for: chatName)
             await client.selectChat(chatName)
+        }
+        .onDisappear {
+            audioPlayer.stop()
+            voiceRecorder.cancelRecording()
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.movie, .pdf, .audio, .data, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            guard case .success(let urls) = result, let fileURL = urls.first else { return }
+            Task {
+                let accessed = fileURL.startAccessingSecurityScopedResource()
+                defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: fileURL),
+                   let remotePath = await client.uploadMedia(data: data, filename: fileURL.lastPathComponent) {
+                    await client.sendMessage(text: "", filePaths: [remotePath])
+                }
+            }
+        }
+        .sheet(isPresented: $showChatInfo) {
+            MobileChatInfoSheet(client: client, chatName: chatName)
+        }
+        .sheet(isPresented: $showLightbox) {
+            if let img = lightboxImage {
+                MobileMediaLightboxView(image: img, title: chatName, fileURL: lightboxURL)
+            }
         }
         .alert("Forward Message", isPresented: $showForwardAlert) {
             TextField("Target chat name", text: $forwardTarget)
@@ -694,12 +1101,7 @@ struct MobileChatDetailView: View {
                 let target = forwardTarget
                 forwardTarget = ""
                 Task {
-                    _ = await client.invoke(tool: "forward_message_by_chat", args: [
-                        "from_chat_name": chatName,
-                        "to_chat_name": [target],
-                        "query": String(m.text.prefix(40)),
-                        "confirm_forward": true
-                    ])
+                    await client.forwardMessage(m, fromChat: chatName, toChats: [target])
                 }
             }
         }
@@ -708,16 +1110,18 @@ struct MobileChatDetailView: View {
 
 struct MobileMessageBubble: View {
     @ObservedObject var client: MobileRelayClient
+    let chatName: String
     let msg: MobileChatMessage
+    @ObservedObject var audioPlayer: MobileAudioPlayer
     let onForward: () -> Void
+    let onOpenLightbox: (PlatformImage, URL?) -> Void
 
     var body: some View {
         if msg.isSystem {
             Text(msg.text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 12).padding(.vertical, 4)
                 .background(MobileTheme.subtleSurface.opacity(0.8))
                 .clipShape(Capsule())
                 .frame(maxWidth: .infinity)
@@ -738,28 +1142,36 @@ struct MobileMessageBubble: View {
                             .background(Color.black.opacity(0.05))
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
+
+                    // Inline Voice Playback Card
+                    if msg.isVoiceMessage {
+                        voiceBubbleContent
+                    }
+
+                    // Inline Image / Sticker / Video / File Preview Card
+                    if msg.isImageMessage || msg.isStickerMessage {
+                        imagePreviewContent
+                    } else if msg.isVideoMessage || msg.isFileMessage {
+                        filePreviewContent
+                    }
+
                     HStack(alignment: .bottom, spacing: 6) {
-                        if msg.isVoiceMessage {
-                            Image(systemName: "waveform")
-                                .foregroundStyle(MobileTheme.green)
-                        }
                         Text(msg.text)
                             .font(.body)
                             .textSelection(.enabled)
-                    }
-                    HStack(spacing: 4) {
-                        if let t = msg.time {
-                            Text(t).font(.caption2).foregroundStyle(.secondary)
-                        }
-                        if msg.isSelf {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(MobileTheme.linkBlue)
+                        HStack(spacing: 4) {
+                            if let t = msg.time {
+                                Text(t).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if msg.isSelf {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(MobileTheme.linkBlue)
+                            }
                         }
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(msg.isSelf ? MobileTheme.selfBubble : MobileTheme.otherBubble)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
@@ -769,6 +1181,25 @@ struct MobileMessageBubble: View {
                     }
                     Button { onForward() } label: {
                         Label("Forward", systemImage: "arrowshape.turn.up.right")
+                    }
+                    Button {
+                        Task { await client.favoriteMessage(msg) }
+                    } label: {
+                        Label("Favorite", systemImage: "star")
+                    }
+                    if msg.isVoiceMessage {
+                        Button {
+                            Task { await client.transcribeVoice(message: msg) }
+                        } label: {
+                            Label("Transcribe Voice", systemImage: "waveform.and.magnifyingglass")
+                        }
+                    }
+                    if msg.isMediaMessage || msg.isVoiceMessage {
+                        Button {
+                            Task { _ = await client.fetchAndCacheMedia(for: msg, chatName: chatName) }
+                        } label: {
+                            Label("Download Media", systemImage: "arrow.down.circle")
+                        }
                     }
                     Button {
                         #if canImport(UIKit)
@@ -782,77 +1213,231 @@ struct MobileMessageBubble: View {
                     }
                     if msg.isSelf {
                         Button(role: .destructive) {
-                            Task {
-                                _ = await client.invoke(tool: "recall_message", args: [
-                                    "chat_name": client.activeChat ?? "",
-                                    "query": String(msg.text.prefix(40)),
-                                    "confirm": true
-                                ])
-                                if let active = client.activeChat {
-                                    await client.loadMessages(chatName: active, reset: true)
-                                }
-                            }
+                            Task { await client.recallMessage(msg) }
                         } label: {
                             Label("Recall", systemImage: "arrow.uturn.backward")
                         }
+                    }
+                    Button(role: .destructive) {
+                        Task { await client.deleteMessage(msg) }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
                     }
                 }
                 if !msg.isSelf { Spacer(minLength: 56) }
             }
         }
     }
-}
 
-// MARK: - Updates / Moments Tab
-
-struct MobileMomentsView: View {
-    @ObservedObject var client: MobileRelayClient
-    @State private var showComposer = false
-    @State private var postText = ""
-
-    var body: some View {
-        List(client.moments) { item in
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    MobileAvatarView(client: client, name: item.author, size: 38)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.author).font(.headline)
-                        if let t = item.time {
-                            Text(t).font(.caption).foregroundStyle(.secondary)
+    private var voiceBubbleContent: some View {
+        let isThisPlaying = audioPlayer.playingMessageId == msg.id && audioPlayer.isPlaying
+        let isLoading = client.loadingMediaIds.contains(msg.id)
+        return HStack(spacing: 10) {
+            Button {
+                if isThisPlaying {
+                    audioPlayer.stop()
+                } else if let url = client.cachedMediaURLs[msg.id] {
+                    audioPlayer.togglePlay(url: url, messageId: msg.id)
+                } else {
+                    Task {
+                        if let url = await client.fetchAndCacheMedia(for: msg, chatName: chatName) {
+                            audioPlayer.play(url: url, messageId: msg.id)
                         }
-                    }
-                    Spacer()
-                    Button {
-                        Task {
-                            _ = await client.invoke(tool: "interact_moment", args: [
-                                "action": "like",
-                                "author": item.author,
-                                "query": String(item.text.prefix(24)),
-                                "confirm": true
-                            ])
-                            await client.loadMoments()
-                        }
-                    } label: {
-                        Image(systemName: "heart")
-                            .foregroundStyle(MobileTheme.green)
                     }
                 }
-                Text(item.text).font(.body)
-                if !item.likes.isEmpty {
-                    Text("♡ \(item.likes.joined(separator: ", "))")
-                        .font(.caption)
-                        .foregroundStyle(MobileTheme.linkBlue)
+            } label: {
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: isThisPlaying ? "stop.circle.fill" : "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(MobileTheme.green)
                 }
             }
-            .padding(.vertical, 4)
+            Image(systemName: "waveform")
+                .foregroundStyle(MobileTheme.green)
+            if isThisPlaying && audioPlayer.duration > 0 {
+                Text("\(Int(audioPlayer.currentTime))s / \(Int(audioPlayer.duration))s")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if let dur = msg.voice_duration_sec {
+                Text("\(dur)s")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Voice")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .listStyle(.plain)
-        .refreshable { await client.loadMoments() }
-        .task { await client.loadMoments() }
-        .navigationTitle("Updates")
+        .padding(.vertical, 2)
+    }
+
+    private var imagePreviewContent: some View {
+        Group {
+            if let img = client.cachedMediaImages[msg.id] {
+                Image(platformImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: 220, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .onTapGesture {
+                        onOpenLightbox(img, client.cachedMediaURLs[msg.id])
+                    }
+            } else {
+                Button {
+                    Task {
+                        if let url = await client.fetchAndCacheMedia(for: msg, chatName: chatName),
+                           let img = client.cachedMediaImages[msg.id] {
+                            onOpenLightbox(img, url)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if client.loadingMediaIds.contains(msg.id) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "photo")
+                        }
+                        Text("Load Image Preview")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.black.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+    }
+
+    private var filePreviewContent: some View {
+        Group {
+            if let url = client.cachedMediaURLs[msg.id] {
+                ShareLink(item: url) {
+                    HStack(spacing: 8) {
+                        Image(systemName: msg.isVideoMessage ? "film" : "doc.fill")
+                            .foregroundStyle(MobileTheme.green)
+                        Text(url.lastPathComponent)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.caption)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.black.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            } else {
+                Button {
+                    Task { _ = await client.fetchAndCacheMedia(for: msg, chatName: chatName) }
+                } label: {
+                    HStack(spacing: 8) {
+                        if client.loadingMediaIds.contains(msg.id) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: msg.isVideoMessage ? "film" : "doc.fill")
+                        }
+                        Text(msg.isVideoMessage ? "Download Video" : "Download File")
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.black.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Updates / Moments & Favorites Tab
+
+public struct MobileMomentsView: View {
+    @ObservedObject var client: MobileRelayClient
+    @State private var segment: Int = 0 // 0 = Moments, 1 = Favorites
+    @State private var showComposer = false
+    @State private var postText = ""
+    @State private var commentTarget: MobileMomentItem? = nil
+    @State private var commentText = ""
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            Picker("Section", selection: $segment) {
+                Text("Moments").tag(0)
+                Text("Favorites").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            if segment == 0 {
+                List(client.moments) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            MobileAvatarView(client: client, name: item.author, size: 38)
+                            VStack(alignment: .leading) {
+                                Text(item.author).font(.headline)
+                                if let t = item.time {
+                                    Text(t).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button {
+                                Task {
+                                    await client.interactMoment(
+                                        action: "like",
+                                        author: item.author,
+                                        query: String(item.text.prefix(24))
+                                    )
+                                }
+                            } label: {
+                                Image(systemName: "heart").foregroundStyle(MobileTheme.green)
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button {
+                                commentText = ""
+                                commentTarget = item
+                            } label: {
+                                Image(systemName: "bubble.right").foregroundStyle(MobileTheme.green)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Text(item.text).font(.body)
+                        if !item.likes.isEmpty {
+                            Text("♡ \(item.likes.joined(separator: ", "))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !item.comments.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(item.comments) { c in
+                                    HStack(alignment: .top, spacing: 4) {
+                                        Text(c.author + ":").font(.caption.bold())
+                                        Text(c.text).font(.caption)
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(MobileTheme.subtleSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .listStyle(.plain)
+                .refreshable { await client.loadMoments() }
+                .task { await client.loadMoments() }
+            } else {
+                MobileFavoritesView(client: client)
+            }
+        }
+        .navigationTitle(segment == 0 ? "Updates" : "Favorites")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { showComposer = true } label: { Image(systemName: "camera.fill") }
+            if segment == 0 {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { showComposer = true } label: { Image(systemName: "camera.fill") }
+                }
             }
         }
         .sheet(isPresented: $showComposer) {
@@ -881,19 +1466,59 @@ struct MobileMomentsView: View {
                 }
             }
         }
+        .sheet(item: $commentTarget) { moment in
+            NavigationStack {
+                Form {
+                    Section("Replying to \(moment.author)") {
+                        Text(moment.text)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                    }
+                    Section("Comment") {
+                        TextField("Write a comment...", text: $commentText, axis: .vertical)
+                            .lineLimit(1...4)
+                    }
+                }
+                .navigationTitle("Comment on Moment")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { commentTarget = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Send") {
+                            let text = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let target = moment
+                            commentTarget = nil
+                            guard !text.isEmpty else { return }
+                            Task {
+                                await client.interactMoment(
+                                    action: "comment",
+                                    author: target.author,
+                                    query: String(target.text.prefix(24)),
+                                    commentText: text
+                                )
+                            }
+                        }
+                        .disabled(commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
     }
 }
 
-// MARK: - Contacts Tab
+// MARK: - Contacts Tab (Friend Requests Accept/Ignore + Contact Star/Block)
 
-struct MobileContactsView: View {
+public struct MobileContactsView: View {
     @ObservedObject var client: MobileRelayClient
+    var selectedChatBinding: Binding<String?>? = nil
     @State private var query = ""
     @State private var showAdd = false
-    @State private var wechatId = ""
+    @State private var wechatID = ""
     @State private var greeting = ""
 
-    var body: some View {
+    public var body: some View {
         List {
             if !client.friendRequests.isEmpty {
                 Section("Friend Requests") {
@@ -906,15 +1531,14 @@ struct MobileContactsView: View {
                                 }
                             }
                             Spacer()
+                            Button("Ignore") {
+                                Task { await client.handleFriendRequest(name: req.name, action: "ignore") }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.secondary)
+
                             Button("Accept") {
-                                Task {
-                                    _ = await client.invoke(tool: "handle_friend_request", args: [
-                                        "name": req.name,
-                                        "action": "accept",
-                                        "confirm": true
-                                    ])
-                                    await client.loadFriendRequests()
-                                }
+                                Task { await client.handleFriendRequest(name: req.name, action: "accept") }
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(MobileTheme.green)
@@ -922,21 +1546,68 @@ struct MobileContactsView: View {
                     }
                 }
             }
+
             Section("Contacts (\(client.contacts.count))") {
                 ForEach(client.contacts) { contact in
-                    NavigationLink(value: MobileChatSession(
-                        name: contact.name, unread: false, unread_count: nil,
-                        muted: false, pinned: false, mentioned_me: false,
-                        has_draft: false, time: nil, preview: nil, is_active: false
-                    )) {
-                        HStack(spacing: 12) {
-                            MobileAvatarView(client: client, name: contact.name, size: 38)
-                            VStack(alignment: .leading) {
-                                Text(contact.name).font(.body.weight(.medium))
-                                if let wid = contact.wechat_id {
-                                    Text(wid).font(.caption).foregroundStyle(.secondary)
-                                }
+                    Group {
+                        if let binding = selectedChatBinding {
+                            Button {
+                                binding.wrappedValue = contact.name
+                            } label: {
+                                contactRow(contact)
                             }
+                        } else {
+                            NavigationLink(value: MobileChatSession(
+                                name: contact.name, unread: false, unread_count: nil,
+                                muted: false, pinned: false, mentioned_me: false,
+                                has_draft: false, time: nil, preview: nil, is_active: false
+                            )) {
+                                contactRow(contact)
+                            }
+                        }
+                    }
+                    .swipeActions(edge: .leading) {
+                        Button {
+                            Task {
+                                await client.manageContact(
+                                    chatName: contact.name,
+                                    action: contact.is_starred ? "unstar" : "star"
+                                )
+                            }
+                        } label: {
+                            Label(contact.is_starred ? "Unstar" : "Star", systemImage: contact.is_starred ? "star.slash" : "star.fill")
+                        }
+                        .tint(.yellow)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            Task {
+                                await client.manageContact(chatName: contact.name, action: "block")
+                            }
+                        } label: {
+                            Label("Block", systemImage: "hand.raised.fill")
+                        }
+                    }
+                    .contextMenu {
+                        Button {
+                            Task {
+                                await client.manageContact(
+                                    chatName: contact.name,
+                                    action: contact.is_starred ? "unstar" : "star"
+                                )
+                            }
+                        } label: {
+                            Label(contact.is_starred ? "Unstar Contact" : "Star Contact", systemImage: "star")
+                        }
+                        Button {
+                            Task { await client.manageContact(chatName: contact.name, action: "unblock") }
+                        } label: {
+                            Label("Unblock Contact", systemImage: "checkmark.shield")
+                        }
+                        Button(role: .destructive) {
+                            Task { await client.manageContact(chatName: contact.name, action: "block") }
+                        } label: {
+                            Label("Block Contact", systemImage: "hand.raised")
                         }
                     }
                 }
@@ -960,7 +1631,7 @@ struct MobileContactsView: View {
         .sheet(isPresented: $showAdd) {
             NavigationStack {
                 Form {
-                    TextField("WeChat ID / Phone", text: $wechatId)
+                    TextField("WeChat ID / Phone", text: $wechatID)
                     TextField("Greeting (optional)", text: $greeting)
                 }
                 .navigationTitle("Add Contact")
@@ -968,17 +1639,38 @@ struct MobileContactsView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showAdd = false } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Send") {
+                            let id = wechatID
+                            let gr = greeting
+                            showAdd = false
+                            wechatID = ""
+                            greeting = ""
                             Task {
                                 _ = await client.invoke(tool: "add_contact_by_wechat_id", args: [
-                                    "wechat_id": wechatId,
-                                    "greeting": greeting,
+                                    "wechat_id": id,
+                                    "greeting": gr,
                                     "confirm": true
                                 ])
-                                showAdd = false
                             }
                         }
-                        .disabled(wechatId.isEmpty)
+                        .disabled(wechatID.isEmpty)
                     }
+                }
+            }
+        }
+    }
+
+    private func contactRow(_ contact: MobileContactEntry) -> some View {
+        HStack(spacing: 12) {
+            MobileAvatarView(client: client, name: contact.name, size: 38)
+            VStack(alignment: .leading) {
+                HStack(spacing: 4) {
+                    Text(contact.name).font(.body.weight(.medium)).foregroundStyle(.primary)
+                    if contact.is_starred {
+                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
+                    }
+                }
+                if let wid = contact.wechat_id {
+                    Text(wid).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -987,34 +1679,37 @@ struct MobileContactsView: View {
 
 // MARK: - Global Search Tab
 
-struct MobileSearchView: View {
+public struct MobileSearchView: View {
     @ObservedObject var client: MobileRelayClient
+    var selectedChatBinding: Binding<String?>? = nil
     @State private var query = ""
     @State private var liveSearch = false
 
-    var body: some View {
+    public var body: some View {
         VStack(spacing: 0) {
             Picker("Mode", selection: $liveSearch) {
                 Text("Instant Cache").tag(false)
                 Text("Live Host").tag(true)
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 16).padding(.vertical, 8)
 
             List(client.searchHits) { hit in
-                NavigationLink(value: MobileChatSession(
-                    name: hit.chat_name, unread: false, unread_count: nil,
-                    muted: false, pinned: false, mentioned_me: false,
-                    has_draft: false, time: hit.time, preview: hit.text, is_active: false
-                )) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(hit.chat_name).font(.headline)
-                            Spacer()
-                            if let t = hit.time { Text(t).font(.caption).foregroundStyle(.secondary) }
+                Group {
+                    if let binding = selectedChatBinding {
+                        Button {
+                            binding.wrappedValue = hit.chat_name
+                        } label: {
+                            hitRow(hit)
                         }
-                        Text(hit.text).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    } else {
+                        NavigationLink(value: MobileChatSession(
+                            name: hit.chat_name, unread: false, unread_count: nil,
+                            muted: false, pinned: false, mentioned_me: false,
+                            has_draft: false, time: hit.time, preview: hit.text, is_active: false
+                        )) {
+                            hitRow(hit)
+                        }
                     }
                 }
             }
@@ -1029,20 +1724,31 @@ struct MobileSearchView: View {
             MobileChatDetailView(client: client, chatName: chat.name)
         }
     }
+
+    private func hitRow(_ hit: MobileSearchHit) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(hit.chat_name).font(.headline).foregroundStyle(.primary)
+                Spacer()
+                if let t = hit.time { Text(t).font(.caption).foregroundStyle(.secondary) }
+            }
+            Text(hit.text).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+        }
+    }
 }
 
-// MARK: - Settings Tab (Multi-Account Relay + Remote QR + Diagnostics)
+// MARK: - Settings Tab (Multi-Account Relay + Cache Stats + FaceID/TouchID Lock + Remote QR)
 
-struct MobileSettingsView: View {
+public struct MobileSettingsView: View {
     @ObservedObject var manager: RelayAccountManager
     @ObservedObject var client: MobileRelayClient
-
+    @ObservedObject var lockManager: MobileAppLockManager
     @State private var showAddAccount = false
     @State private var editingAccount: RelayAccount? = nil
     @State private var showQRSheet = false
     @State private var probeText: String? = nil
 
-    var body: some View {
+    public var body: some View {
         Form {
             Section("Active Relay Status") {
                 HStack {
@@ -1071,6 +1777,32 @@ struct MobileSettingsView: View {
                 }
             }
 
+            Section("SQLite Cache Stats") {
+                if let stats = client.cacheStats {
+                    LabeledContent("Cached Chats", value: "\(stats.total_chats)")
+                    LabeledContent("Cached Messages", value: "\(stats.total_messages)")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Database Path").font(.caption).foregroundStyle(.secondary)
+                        Text(stats.db_path).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                } else {
+                    Text("No cache stats loaded yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await client.loadCacheStats() }
+                } label: {
+                    Label("Refresh Cache Stats", systemImage: "arrow.clockwise")
+                }
+            }
+
+            Section("Security") {
+                Toggle(isOn: $lockManager.isLockEnabled) {
+                    Label("Lock with \(lockManager.biometryLabel)", systemImage: lockManager.biometryIcon)
+                }
+            }
+
             Section("Relay Accounts (\(manager.accounts.count))") {
                 ForEach(manager.accounts) { acc in
                     HStack {
@@ -1090,9 +1822,7 @@ struct MobileSettingsView: View {
                         Button("Delete", role: .destructive) { manager.deleteAccount(acc) }
                     }
                 }
-                Button {
-                    showAddAccount = true
-                } label: {
+                Button { showAddAccount = true } label: {
                     Label("Add Remote Relay Account", systemImage: "plus.circle.fill")
                 }
             }
@@ -1104,9 +1834,17 @@ struct MobileSettingsView: View {
                 } label: {
                     Label("Remote Login QR Code", systemImage: "qrcode")
                 }
+                NavigationLink {
+                    MobileFavoritesView(client: client)
+                } label: {
+                    Label("Saved Favorites", systemImage: "star.square.on.square")
+                }
             }
         }
         .navigationTitle("Settings")
+        .task {
+            await client.loadCacheStats()
+        }
         .sheet(isPresented: $showAddAccount) {
             AddEditRelayAccountSheet(manager: manager, existing: nil)
         }
@@ -1135,9 +1873,7 @@ struct MobileSettingsView: View {
                 .padding()
                 .navigationTitle("Remote Login QR")
                 .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { showQRSheet = false }
-                    }
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { showQRSheet = false } }
                 }
             }
         }

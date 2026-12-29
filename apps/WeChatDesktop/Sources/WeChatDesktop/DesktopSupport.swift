@@ -130,6 +130,77 @@ final class DesktopBonjourBrowser: ObservableObject {
     }
 }
 
+// MARK: - Local Offline Disk Cache (~/Library/Caches/WeChatDesktop/offline-cache.json)
+
+struct OfflineProfileSnapshot: Codable {
+    var updatedAt: Date
+    var chats: [ChatSession]
+    var messagesByChat: [String: [ChatMessage]]
+}
+
+struct OfflineDiskCacheStore: Codable {
+    var profiles: [String: OfflineProfileSnapshot] = [:]
+}
+
+final class OfflineDiskCache {
+    static let shared = OfflineDiskCache()
+    private let ioQueue = DispatchQueue(label: "com.hongkongkiwi.wechat-relay.offline-cache", qos: .utility)
+
+    private var cacheFileURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
+        return base
+            .appendingPathComponent("WeChatDesktop", isDirectory: true)
+            .appendingPathComponent("offline-cache.json")
+    }
+
+    private func normalizedKey(for profileURL: String) -> String {
+        profileURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    func loadSnapshot(for profileURL: String) -> OfflineProfileSnapshot? {
+        let key = normalizedKey(for: profileURL)
+        guard !key.isEmpty,
+              let data = try? Data(contentsOf: cacheFileURL),
+              let store = try? JSONDecoder().decode(OfflineDiskCacheStore.self, from: data) else {
+            return nil
+        }
+        return store.profiles[key]
+    }
+
+    func saveSnapshot(profileURL: String, chats: [ChatSession], messagesByChat: [String: [ChatMessage]]) {
+        let key = normalizedKey(for: profileURL)
+        guard !key.isEmpty else { return }
+
+        // Cap stored messages per chat to keep the offline cache fast and compact
+        var trimmedMessages: [String: [ChatMessage]] = [:]
+        for (chatName, msgs) in messagesByChat.prefix(50) where !msgs.isEmpty {
+            trimmedMessages[chatName] = Array(msgs.suffix(60))
+        }
+        let snapshot = OfflineProfileSnapshot(
+            updatedAt: Date(),
+            chats: chats,
+            messagesByChat: trimmedMessages
+        )
+        let url = cacheFileURL
+
+        ioQueue.async {
+            var store = (try? Data(contentsOf: url)).flatMap {
+                try? JSONDecoder().decode(OfflineDiskCacheStore.self, from: $0)
+            } ?? OfflineDiskCacheStore()
+            store.profiles[key] = snapshot
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let encoded = try? JSONEncoder().encode(store) {
+                try? encoded.write(to: url, options: .atomic)
+            }
+        }
+    }
+}
+
 // MARK: - Touch ID / Biometric Lock Manager
 
 @MainActor

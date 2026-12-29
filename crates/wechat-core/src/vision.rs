@@ -56,7 +56,8 @@ pub fn find_wechat_instances(filter_pid: Option<i32>) -> Vec<WeChatInstance> {
         if w.layer != 0 {
             continue;
         }
-        if w.bounds.width < 480.0 || w.bounds.height < 360.0 {
+        // Allow WeChat's logged-out QR login window (~280x380) as well as main windows
+        if w.bounds.width < 240.0 || w.bounds.height < 320.0 {
             continue;
         }
         if w.title.is_empty() {
@@ -124,7 +125,10 @@ pub fn find_main_window(filter_pid: Option<i32>) -> Result<NativeWindow> {
         if let Some(target_pid) = filter_pid {
             WeChatError::new(
                 "instance_not_found",
-                format!("No running WeChat main window found for PID {}.", target_pid),
+                format!(
+                    "No running WeChat main window found for PID {}.",
+                    target_pid
+                ),
             )
             .with_hint("Call list_wechat_instances to inspect currently running WeChat PIDs.")
         } else {
@@ -194,13 +198,15 @@ impl WindowSnapshot {
             ));
         }
 
-        let (rgba, img_width, img_height) =
-            ffi::capture_window_rgba(window.window_id, retina).ok_or_else(|| {
+        let (rgba, img_width, img_height) = ffi::capture_window_rgba(window.window_id, retina)
+            .ok_or_else(|| {
                 WeChatError::new(
                     "capture_failed",
                     format!("Failed to capture WeChat window {}", window.window_id),
                 )
-                .with_hint("Ensure WeChat is not minimized to the Dock and Screen Recording is enabled.")
+                .with_hint(
+                    "Ensure WeChat is not minimized to the Dock and Screen Recording is enabled.",
+                )
             })?;
 
         let scale_x = if window.bounds.width > 0.0 {
@@ -244,7 +250,10 @@ impl WindowSnapshot {
                 .ok_or_else(|| {
                     WeChatError::new(
                         "capture_failed",
-                        format!("Failed to capture WeChat window {} with popups", window.window_id),
+                        format!(
+                            "Failed to capture WeChat window {} with popups",
+                            window.window_id
+                        ),
                     )
                     .with_hint(
                         "Ensure WeChat is visible on screen and Screen Recording is enabled.",
@@ -356,7 +365,12 @@ impl WindowSnapshot {
     }
 
     pub fn ocr_full(&self) -> Vec<OcrTextBox> {
-        self.ocr_rect(Rect::new(0.0, 0.0, self.logical_width(), self.logical_height()))
+        self.ocr_rect(Rect::new(
+            0.0,
+            0.0,
+            self.logical_width(),
+            self.logical_height(),
+        ))
     }
 }
 
@@ -381,9 +395,8 @@ impl MainWindowLayout {
         let h = snap.logical_height();
 
         let rail_w = 60.0_f64.min(w * 0.12);
-        let sidebar_right_x = detect_sidebar_divider(snap, rail_w, w).unwrap_or_else(|| {
-            (rail_w + 260.0).min(w * 0.42)
-        });
+        let sidebar_right_x = detect_sidebar_divider(snap, rail_w, w)
+            .unwrap_or_else(|| (rail_w + 260.0).min(w * 0.42));
 
         let header_h = 56.0_f64.min(h * 0.12);
         let composer_h = (h * 0.22).clamp(115.0, 210.0);
@@ -391,7 +404,12 @@ impl MainWindowLayout {
 
         let rail_rect = Rect::new(0.0, 0.0, rail_w, h);
         let sidebar_rect = Rect::new(rail_w, 0.0, (sidebar_right_x - rail_w).max(120.0), h);
-        let search_box_rect = Rect::new(rail_w + 10.0, 14.0, (sidebar_rect.width - 52.0).max(80.0), 28.0);
+        let search_box_rect = Rect::new(
+            rail_w + 10.0,
+            14.0,
+            (sidebar_rect.width - 52.0).max(80.0),
+            28.0,
+        );
         let chat_list_rect = Rect::new(
             rail_w,
             header_h,
@@ -573,10 +591,7 @@ pub fn detect_active_chat_title(
 }
 
 /// Parse visible recent chats from the WeChat sidebar using Vision OCR + pixel badge detection.
-pub fn parse_sidebar_chats(
-    snap: &WindowSnapshot,
-    layout: &MainWindowLayout,
-) -> Vec<ChatSession> {
+pub fn parse_sidebar_chats(snap: &WindowSnapshot, layout: &MainWindowLayout) -> Vec<ChatSession> {
     let mut boxes = snap.ocr_rect(layout.chat_list_rect);
     if boxes.is_empty() {
         return Vec::new();
@@ -605,8 +620,7 @@ pub fn parse_sidebar_chats(
     }
 
     // Detect active chat title once so `is_active` is accurate even if the list fills the sidebar
-    let active_title_norm = detect_active_chat_title(snap, layout)
-        .map(|t| t.trim().to_lowercase());
+    let active_title_norm = detect_active_chat_title(snap, layout).map(|t| t.trim().to_lowercase());
 
     let mut sessions = Vec::new();
     for (row_cy, mut row_boxes) in rows {
@@ -723,10 +737,7 @@ pub fn parse_sidebar_chats(
 }
 
 /// Parse visible messages in the active chat pane using Vision OCR + bubble geometry/color.
-pub fn parse_chat_messages(
-    snap: &WindowSnapshot,
-    layout: &MainWindowLayout,
-) -> Vec<ChatMessage> {
+pub fn parse_chat_messages(snap: &WindowSnapshot, layout: &MainWindowLayout) -> Vec<ChatMessage> {
     let mut boxes = snap.ocr_rect(layout.message_area_rect);
     if boxes.is_empty() {
         return Vec::new();
@@ -760,7 +771,13 @@ pub fn parse_chat_messages(
         let (cx, cy) = b.rect.center();
         let centered = (cx - pane_mid_x).abs() < pane_w * 0.14 && b.rect.width < pane_w * 0.45;
 
-        if centered && (looks_like_time_str(&txt) || txt.contains("recalled") || txt.contains("撤回") || txt.contains("invited") || txt.contains("邀请")) {
+        if centered
+            && (looks_like_time_str(&txt)
+                || txt.contains("recalled")
+                || txt.contains("撤回")
+                || txt.contains("invited")
+                || txt.contains("邀请"))
+        {
             if looks_like_time_str(&txt) {
                 current_time = Some(txt.clone());
             }
@@ -782,11 +799,13 @@ pub fn parse_chat_messages(
 
         // Sample bubble background color around the OCR box
         let probe_left = snap.pixel_at_logical((b.rect.x - 4.0).max(pane_x), cy);
-        let probe_right = snap.pixel_at_logical((b.rect.right() + 4.0).min(pane_x + pane_w - 1.0), cy);
+        let probe_right =
+            snap.pixel_at_logical((b.rect.right() + 4.0).min(pane_x + pane_w - 1.0), cy);
         let is_green = is_green_self_bubble(probe_left, dark_mode)
             || is_green_self_bubble(probe_right, dark_mode);
 
-        let right_aligned = b.rect.right() > pane_x + pane_w * 0.72 && b.rect.x > pane_x + pane_w * 0.28;
+        let right_aligned =
+            b.rect.right() > pane_x + pane_w * 0.72 && b.rect.x > pane_x + pane_w * 0.28;
         let sender = if is_green || right_aligned {
             MessageSender::SelfUser
         } else {
@@ -867,16 +886,28 @@ pub fn classify_message_type(txt: &str, is_voice: Option<bool>) -> &'static str 
     if t.contains("[位置]") || lower.contains("[location]") || lower.contains("shared location") {
         return "location";
     }
-    if t.contains("[名片]") || t.contains("个人名片") || lower.contains("[contact card]") || lower.contains("contact card") {
+    if t.contains("[名片]")
+        || t.contains("个人名片")
+        || lower.contains("[contact card]")
+        || lower.contains("contact card")
+    {
         return "contact_card";
     }
-    if t.contains("[小程序]") || t.contains("小程序") || lower.contains("[mini program]") || lower.contains("mini program") {
+    if t.contains("[小程序]")
+        || t.contains("小程序")
+        || lower.contains("[mini program]")
+        || lower.contains("mini program")
+    {
         return "mini_program";
     }
     if t.contains("[微信红包]") || t.contains("微信红包") || lower.contains("red packet") {
         return "red_packet";
     }
-    if t.contains("[转账]") || t.contains("微信转账") || lower.contains("wechat transfer") || lower.contains("transfer to you") {
+    if t.contains("[转账]")
+        || t.contains("微信转账")
+        || lower.contains("wechat transfer")
+        || lower.contains("transfer to you")
+    {
         return "transfer";
     }
     if t.contains("[动画表情]") || lower.contains("[sticker]") {
@@ -888,7 +919,11 @@ pub fn classify_message_type(txt: &str, is_voice: Option<bool>) -> &'static str 
     if t.contains("[文件]") || lower.contains("[file]") {
         return "file";
     }
-    if t.contains("[链接]") || lower.contains("[link]") || lower.starts_with("http://") || lower.starts_with("https://") {
+    if t.contains("[链接]")
+        || lower.contains("[link]")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
         return "link";
     }
     "text"
@@ -1038,10 +1073,19 @@ mod tests {
         assert_eq!(classify_message_type("hello", None), "text");
         assert_eq!(classify_message_type("5\"", Some(true)), "voice");
         assert_eq!(classify_message_type("[视频]", None), "video");
-        assert_eq!(classify_message_type("[位置] Central Park", None), "location");
+        assert_eq!(
+            classify_message_type("[位置] Central Park", None),
+            "location"
+        );
         assert_eq!(classify_message_type("[名片] Alice", None), "contact_card");
-        assert_eq!(classify_message_type("[小程序] Meituan", None), "mini_program");
-        assert_eq!(classify_message_type("[微信红包] Happy New Year", None), "red_packet");
+        assert_eq!(
+            classify_message_type("[小程序] Meituan", None),
+            "mini_program"
+        );
+        assert_eq!(
+            classify_message_type("[微信红包] Happy New Year", None),
+            "red_packet"
+        );
         assert_eq!(classify_message_type("[转账] ¥100", None), "transfer");
         assert_eq!(classify_message_type("[文件] report.pdf", None), "file");
         assert_eq!(classify_message_type("https://example.com", None), "link");
