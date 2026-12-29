@@ -80,7 +80,7 @@ struct RootWorkspaceView: View {
     var body: some View {
         HStack(spacing: 0) {
             // Official macOS WeChat 4.x Dark Icon Rail (60pt wide, #2E2E2E)
-            VStack(spacing: 16) {
+            VStack(spacing: 10) {
                 // Distinct WeChat Relay Brand Mark + Connection Status Dot
                 ZStack(alignment: .bottomTrailing) {
                     WeChatRelayLogoView(size: 36)
@@ -90,7 +90,7 @@ struct RootWorkspaceView: View {
                         .overlay(Circle().stroke(WeChatTheme.railBackground, lineWidth: 1.5))
                         .offset(x: 2, y: 2)
                 }
-                .padding(.top, 34) // Clears macOS traffic-light window controls
+                .padding(.top, 24)
                 .help("WeChat Relay — \(client.statusMessage)")
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("WeChat Relay")
@@ -162,12 +162,13 @@ struct RootWorkspaceView: View {
                                 .foregroundStyle(Color.white.opacity(0.8))
                             if let pid = client.selectedPid {
                                 Text("\(pid)")
-                                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(Color.white.opacity(0.65))
                                     .lineLimit(1)
                             }
                         }
-                        .frame(width: 46, height: 36)
+                        .frame(width: 50, height: 38)
+                        .accessibilityElement(children: .ignore)
                         .contentShape(Rectangle())
                     }
                     .menuStyle(.button)
@@ -175,7 +176,7 @@ struct RootWorkspaceView: View {
                     .menuIndicator(.hidden)
                     .frame(width: 46)
                     .help("Switch WeChat Instance (\(client.instances.count) running)")
-                    .accessibilityLabel("Switch WeChat Instance")
+                    .accessibilityLabel("Switch WeChat Instance, \(client.instances.count) running")
                     .accessibilityValue(client.selectedPid.map { "PID \($0)" } ?? "Auto")
                 }
 
@@ -200,8 +201,8 @@ struct RootWorkspaceView: View {
                             .foregroundStyle(.orange)
                             .accessibilityHidden(true)
                         Text(issue == "accessibility"
-                            ? "macOS Accessibility permission required for sending messages & clicking WeChat UI."
-                            : "macOS Screen Recording permission required for reading WeChat chats & avatars.")
+                            ? "Allow Accessibility to send messages."
+                            : "Allow Screen Recording to read chats and avatars.")
                             .wechatFont(12, weight: .medium)
                             .lineLimit(2)
                         Spacer()
@@ -209,7 +210,7 @@ struct RootWorkspaceView: View {
                             client.openPrivacySettings(kind: issue)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(WeChatTheme.green)
+                        .tint(WeChatTheme.chatSelection)
                         .controlSize(.small)
                         Button("Retry") {
                             client.permissionIssue = nil
@@ -251,17 +252,7 @@ struct RootWorkspaceView: View {
                 Group {
                     switch selectedTab {
                     case .chats:
-                        HSplitView {
-                            ChatListSidebar(
-                                client: client,
-                                searchText: $chatSearch,
-                                selectedTab: $selectedTab
-                            )
-                            .frame(minWidth: 190, idealWidth: 268, maxWidth: 420)
-
-                            ChatDetailView(client: client)
-                                .frame(minWidth: 340)
-                        }
+                        ChatWorkspace(client: client, searchText: $chatSearch)
                     case .contacts:
                         ContactsTabView(client: client, selectedTab: $selectedTab)
                     case .favorites:
@@ -373,6 +364,9 @@ struct RailButton: View {
             }
         }
         .buttonStyle(.plain)
+        .overlay(alignment: .leading) {
+            if active { Capsule().fill(WeChatTheme.green).frame(width: 3, height: 20).offset(x: -8) }
+        }
         .help(title)
         .accessibilityLabel(title)
         .accessibilityValue(badge > 0 ? "\(badge) unread" : "")
@@ -429,6 +423,7 @@ struct WeChatMenuBarPopover: View {
                         .font(.system(size: 12))
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(client.isConnected ? "Refresh chats" : "Reconnect or discover relay")
                 .help(client.isConnected ? "Refresh chats" : "Reconnect / Auto-Discover")
             }
             .padding(.horizontal, 12)
@@ -453,29 +448,36 @@ struct WeChatMenuBarPopover: View {
                         ForEach(prioritizedChats) { chat in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 8) {
-                                    WeChatAvatar(name: chat.name, size: 28, cornerRadius: 4)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 4) {
-                                            Text(chat.name)
-                                                .font(.system(size: 12.5, weight: chat.unread ? .semibold : .regular))
-                                                .lineLimit(1)
-                                            Spacer()
-                                            if let count = chat.unread_count, count > 0 {
-                                                Text("\(count)")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .foregroundStyle(.white)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(WeChatTheme.badgeRed)
-                                                    .clipShape(Capsule())
+                                    HStack(spacing: 8) {
+                                        WeChatAvatar(name: chat.name, size: 28, cornerRadius: 4)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            HStack(spacing: 4) {
+                                                Text(chat.name)
+                                                    .font(.system(size: 12.5, weight: chat.unread ? .semibold : .regular))
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                if let count = chat.unread_count, count > 0 {
+                                                    Text("\(count)")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(WeChatTheme.badgeRed)
+                                                        .clipShape(Capsule())
+                                                }
+                                            }
+                                            if let preview = chat.preview, !preview.isEmpty {
+                                                Text(preview)
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
                                             }
                                         }
-                                        if let preview = chat.preview, !preview.isEmpty {
-                                            Text(preview)
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
+                                    }
+                                    .actionButton("Open \(chat.name), \(chat.unread_count ?? 0) unread, \(chat.preview ?? "")") {
+                                        NSApp.activate(ignoringOtherApps: true)
+                                        NSApp.windows.first(where: { $0.title == "WeChat Relay" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                                        Task { await client.selectChat(chat.name) }
                                     }
                                     Button {
                                         if replyingChat == chat.name {
@@ -491,13 +493,8 @@ struct WeChatMenuBarPopover: View {
                                             .foregroundStyle(replyingChat == chat.name ? WeChatTheme.green : .secondary)
                                     }
                                     .buttonStyle(.borderless)
+                                    .accessibilityLabel("Quick reply to \(chat.name)")
                                     .help("Quick Reply")
-                                }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    NSApp.activate(ignoringOtherApps: true)
-                                    NSApp.windows.first(where: { $0.title == "WeChat Relay" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
-                                    Task { await client.selectChat(chat.name) }
                                 }
 
                                 if replyingChat == chat.name {
@@ -510,7 +507,7 @@ struct WeChatMenuBarPopover: View {
                                             submitQuickReply(to: chat.name)
                                         }
                                         .buttonStyle(.borderedProminent)
-                                        .tint(WeChatTheme.green)
+                                        .tint(WeChatTheme.chatSelection)
                                         .controlSize(.small)
                                         .disabled(sendingReply || quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                     }
@@ -529,7 +526,7 @@ struct WeChatMenuBarPopover: View {
             if let sentFeedback {
                 Text(sentFeedback)
                     .font(.system(size: 11))
-                    .foregroundStyle(WeChatTheme.green)
+                    .foregroundStyle(WeChatTheme.actionText)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
             }

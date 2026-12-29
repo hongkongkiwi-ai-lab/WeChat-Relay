@@ -72,6 +72,14 @@ struct WeChatScaledFontModifier: ViewModifier {
 }
 
 extension View {
+    func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            self.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
     func wechatFont(_ size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
         modifier(WeChatScaledFontModifier(size: size, weight: weight, design: design))
     }
@@ -148,30 +156,46 @@ enum WeChatTheme {
     static let green = Color(red: 0.027, green: 0.757, blue: 0.376)
     static let greenHover = Color(red: 0.024, green: 0.678, blue: 0.337)
 
-    /// Official unread badge red (#FA5151)
-    static let badgeRed = Color(red: 0.980, green: 0.318, blue: 0.318)
+    /// Contrast for white counts on unread badges.
+    static let badgeRed = Color(red: 0.79, green: 0.14, blue: 0.20)
 
-    /// Official Moments / link blue (#576B95)
-    static let linkBlue = Color(red: 0.341, green: 0.420, blue: 0.584)
+    static let linkBlue = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.62, green: 0.78, blue: 1, alpha: 1)
+            : NSColor(srgbRed: 0.17, green: 0.31, blue: 0.55, alpha: 1)
+    })
 
-    /// Left icon rail background (always dark like official macOS WeChat)
+    static let chatSelection = Color(red: 0.0, green: 0.45, blue: 0.28)
+    static let actionText = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.26, green: 0.86, blue: 0.61, alpha: 1)
+            : NSColor(srgbRed: 0.0, green: 0.39, blue: 0.23, alpha: 1)
+    })
+
+    static let metadata = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 0.76, alpha: 1)
+            : NSColor(white: 0.34, alpha: 1)
+    })
+
+    /// Left icon rail background
     static let railBackground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.11, green: 0.11, blue: 0.11, alpha: 1)
+            ? NSColor(red: 0.255, green: 0.26, blue: 0.265, alpha: 1)
             : NSColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1)
     })
 
-    /// Sidebar chat list background (#ECECEC light / #1E1E1E dark)
+    /// Sidebar chat list background
     static let sidebarBackground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.145, green: 0.145, blue: 0.145, alpha: 1)
+            ? NSColor(red: 0.18, green: 0.18, blue: 0.185, alpha: 1)
             : NSColor(red: 0.933, green: 0.933, blue: 0.933, alpha: 1)
     })
 
     /// Sidebar search bar fill
     static let searchFieldBackground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.21, green: 0.21, blue: 0.21, alpha: 1)
+            ? NSColor(red: 0.27, green: 0.27, blue: 0.28, alpha: 1)
             : NSColor(red: 0.886, green: 0.886, blue: 0.886, alpha: 1)
     })
 
@@ -185,14 +209,14 @@ enum WeChatTheme {
     /// Pinned chat row tint
     static let pinnedRow = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.17, green: 0.17, blue: 0.17, alpha: 1)
+            ? NSColor(red: 0.23, green: 0.23, blue: 0.24, alpha: 1)
             : NSColor(red: 0.90, green: 0.90, blue: 0.90, alpha: 1)
     })
 
-    /// Main chat canvas background (#F5F5F5 light / #191919 dark)
+    /// Main chat canvas background
     static let chatCanvas = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.10, green: 0.10, blue: 0.10, alpha: 1)
+            ? NSColor(red: 0.12, green: 0.12, blue: 0.125, alpha: 1)
             : NSColor(red: 0.961, green: 0.961, blue: 0.961, alpha: 1)
     })
 
@@ -203,10 +227,10 @@ enum WeChatTheme {
             : NSColor(red: 0.961, green: 0.961, blue: 0.961, alpha: 1)
     })
 
-    /// Self message bubble (#95EC69 light / #3EB575 dark)
+    /// Self message bubble
     static let selfBubble = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.243, green: 0.710, blue: 0.459, alpha: 1)
+            ? NSColor(red: 0.20, green: 0.81, blue: 0.56, alpha: 1)
             : NSColor(red: 0.584, green: 0.925, blue: 0.412, alpha: 1)
     })
 

@@ -39,8 +39,9 @@ struct ContactsTabView: View {
                             .foregroundStyle(.secondary)
                             .font(.system(size: 12))
                         TextField("Search", text: $query)
+                            .accessibilityLabel("Search contacts")
                             .textFieldStyle(.plain)
-                            .font(.system(size: 12.5))
+                            .wechatFont(13)
                             .onSubmit { Task { await client.loadContacts(query: query) } }
                     }
                     .padding(.horizontal, 8)
@@ -59,10 +60,11 @@ struct ContactsTabView: View {
                             .cornerRadius(4)
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Add Contacts")
                     .help("Add Contacts")
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 52)
+                .frame(minHeight: 52)
                 .background(WeChatTheme.sidebarBackground)
 
                 Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -112,7 +114,7 @@ struct ContactsTabView: View {
                                 }
                                 .font(.caption)
                                 .buttonStyle(.borderless)
-                                .foregroundStyle(WeChatTheme.green)
+                                .foregroundStyle(WeChatTheme.actionText)
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
@@ -133,16 +135,15 @@ struct ContactsTabView: View {
                                         : Color.clear
                                 )
                                 .contentShape(Rectangle())
-                                .onTapGesture {
-                                    selection = .contact(contact)
-                                }
+                                .actionButton(contact.name) { selection = .contact(contact) }
+                                .accessibilityAddTraits(selection == .contact(contact) ? .isSelected : [])
                             }
                         }
                     }
                 }
                 .background(WeChatTheme.sidebarBackground)
             }
-            .frame(minWidth: 180, idealWidth: 268, maxWidth: 380)
+            .frame(minWidth: 200, idealWidth: 280, maxWidth: 580)
 
             // Right Pane: Official Contact Profile Card or Action Form
             ZStack {
@@ -220,7 +221,9 @@ struct ContactsTabView: View {
         .padding(.vertical, 8)
         .background(isSelected ? WeChatTheme.selectedRow : Color.clear)
         .contentShape(Rectangle())
-        .onTapGesture(perform: action)
+        .actionButton(title, action: action)
+        .accessibilityValue(badge > 0 ? "\(badge) new" : "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func contactProfileCard(_ contact: ContactEntry) -> some View {
@@ -232,10 +235,10 @@ struct ContactsTabView: View {
                     WeChatAvatar(name: contact.name, size: 64, cornerRadius: 6)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(contact.name)
-                            .font(.system(size: 20, weight: .semibold))
+                            .wechatFont(20, weight: .semibold)
                         if let wid = contact.wechat_id, !wid.isEmpty {
                             Text("WeChat ID: \(wid)")
-                                .font(.system(size: 12.5))
+                                .wechatFont(13)
                                 .foregroundStyle(.secondary)
                         }
                         if !contact.section.isEmpty {
@@ -296,7 +299,7 @@ struct ContactsTabView: View {
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.white)
                             .frame(width: 160, height: 36)
-                            .background(WeChatTheme.green)
+                            .background(WeChatTheme.chatSelection)
                             .cornerRadius(4)
                     }
                     .buttonStyle(.plain)
@@ -323,16 +326,16 @@ struct ContactsTabView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("New Friends")
-                    .font(.system(size: 15.5, weight: .medium))
+                    .wechatFont(17, weight: .medium)
                 Spacer()
                 Button("Refresh") {
                     Task { await client.loadFriendRequests() }
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(WeChatTheme.green)
+                .foregroundStyle(WeChatTheme.actionText)
             }
             .padding(.horizontal, 24)
-            .frame(height: 52)
+            .frame(minHeight: 52)
             .background(WeChatTheme.headerBackground)
 
             Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -385,7 +388,7 @@ struct ContactsTabView: View {
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
-                                    .tint(WeChatTheme.green)
+                                    .tint(WeChatTheme.chatSelection)
                                     .controlSize(.small)
                                 }
                             }
@@ -421,7 +424,7 @@ struct ContactsTabView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(WeChatTheme.green)
+                .tint(WeChatTheme.chatSelection)
             }
             .padding(28)
             .frame(maxWidth: 440)
@@ -457,7 +460,7 @@ struct ContactsTabView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(WeChatTheme.green)
+                .tint(WeChatTheme.chatSelection)
             }
             .padding(28)
             .frame(maxWidth: 440)
@@ -485,15 +488,16 @@ struct MomentsTabView: View {
             // Top bar
             HStack {
                 Text("Moments")
-                    .font(.system(size: 15.5, weight: .medium))
+                    .wechatFont(17, weight: .medium)
                 Spacer()
                 Button {
                     Task { await client.loadMoments() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13.5))
+                        .wechatFont(15)
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Refresh Moments")
                 .help("Refresh Moments")
 
                 Button {
@@ -505,10 +509,11 @@ struct MomentsTabView: View {
                 }
                 .buttonStyle(.borderless)
                 .padding(.leading, 10)
+                .accessibilityLabel("Post a Moment")
                 .help("Post a Moment")
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
+            .frame(minHeight: 52)
             .background(WeChatTheme.headerBackground)
 
             Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -557,7 +562,7 @@ struct MomentsTabView: View {
                                 Task { await client.loadMoments() }
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(WeChatTheme.green)
+                            .tint(WeChatTheme.chatSelection)
                         }
                         .padding(.vertical, 60)
                     } else {
@@ -579,7 +584,8 @@ struct MomentsTabView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Post to Moments").font(.headline)
                 TextEditor(text: $postContent)
-                    .font(.system(size: 13.5))
+                    .accessibilityLabel("Moment text")
+                    .wechatFont(15)
                     .frame(height: 110)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
@@ -618,7 +624,7 @@ struct MomentsTabView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(WeChatTheme.green)
+                    .tint(WeChatTheme.chatSelection)
                     .disabled(postContent.isEmpty && uploadedMediaPaths.isEmpty)
                 }
             }
@@ -633,11 +639,11 @@ struct MomentsTabView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(item.author)
-                    .font(.system(size: 14, weight: .semibold))
+                    .wechatFont(15, weight: .semibold)
                     .foregroundStyle(WeChatTheme.linkBlue)
 
                 Text(item.text)
-                    .font(.system(size: 13.5))
+                    .wechatFont(15)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
 
@@ -745,7 +751,7 @@ struct MomentsTabView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(WeChatTheme.green)
+                        .tint(WeChatTheme.chatSelection)
                         .controlSize(.small)
                     }
                 }
@@ -791,8 +797,9 @@ struct FavoritesTabView: View {
                         .foregroundStyle(.secondary)
                         .font(.system(size: 12))
                     TextField("Search Favorites", text: $query)
+                        .accessibilityLabel("Search favorites")
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
+                        .wechatFont(13)
                         .onSubmit { Task { await client.loadFavorites(query: query) } }
                 }
                 .padding(.horizontal, 8)
@@ -800,7 +807,7 @@ struct FavoritesTabView: View {
                 .background(WeChatTheme.searchFieldBackground)
                 .cornerRadius(4)
                 .padding(.horizontal, 12)
-                .frame(height: 52)
+                .frame(minHeight: 52)
                 .background(WeChatTheme.sidebarBackground)
 
                 Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -812,7 +819,7 @@ struct FavoritesTabView: View {
                             .foregroundStyle(selectedCategory == cat ? WeChatTheme.green : .secondary)
                             .frame(width: 18)
                         Text(cat)
-                            .font(.system(size: 13))
+                            .wechatFont(14)
                             .lineLimit(1)
                     }
                     .padding(.vertical, 4)
@@ -821,22 +828,22 @@ struct FavoritesTabView: View {
                 .scrollContentBackground(.hidden)
                 .background(WeChatTheme.sidebarBackground)
             }
-            .frame(minWidth: 160, idealWidth: 220, maxWidth: 300)
+            .frame(minWidth: 190, idealWidth: 240, maxWidth: 420)
 
             // Right Favorites Cards
             VStack(spacing: 0) {
                 HStack {
                     Text(selectedCategory)
-                        .font(.system(size: 15.5, weight: .medium))
+                        .wechatFont(17, weight: .medium)
                     Spacer()
                     Button("Refresh") {
                         Task { await client.loadFavorites(query: query) }
                     }
                     .buttonStyle(.borderless)
-                    .foregroundStyle(WeChatTheme.green)
+                    .foregroundStyle(WeChatTheme.actionText)
                 }
                 .padding(.horizontal, 20)
-                .frame(height: 52)
+                .frame(minHeight: 52)
                 .background(WeChatTheme.headerBackground)
 
                 Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -858,7 +865,7 @@ struct FavoritesTabView: View {
                             ForEach(filteredFavorites) { fav in
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text(fav.title)
-                                        .font(.system(size: 13.5))
+                                        .wechatFont(15)
                                         .foregroundStyle(.primary)
                                         .lineLimit(3)
                                     HStack {
@@ -917,6 +924,8 @@ struct GlobalSearchTabView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
                     TextField("Search all WeChat messages & chats…", text: $query)
+                        .wechatFont(14)
+                        .accessibilityLabel("Search all messages and chats")
                         .textFieldStyle(.plain)
                         .onSubmit { runSearch() }
                 }
@@ -937,11 +946,11 @@ struct GlobalSearchTabView: View {
 
                 Button("Search") { runSearch() }
                     .buttonStyle(.borderedProminent)
-                    .tint(WeChatTheme.green)
+                    .tint(WeChatTheme.chatSelection)
                     .fixedSize()
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
+            .frame(minHeight: 52)
             .background(WeChatTheme.headerBackground)
 
             Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -952,7 +961,7 @@ struct GlobalSearchTabView: View {
                         .font(.system(size: 38))
                         .foregroundStyle(.secondary.opacity(0.25))
                     Text("Instant Cache searches your local SQLite message archive; Live WeChat queries the running Mac WeChat window.")
-                        .font(.system(size: 12.5))
+                        .wechatFont(13)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 420)
@@ -968,14 +977,14 @@ struct GlobalSearchTabView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack {
                                         Text(hit.chat_name)
-                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .wechatFont(15, weight: .semibold)
                                         Spacer()
                                         if let t = hit.time {
                                             Text(t).font(.system(size: 11)).foregroundStyle(.secondary)
                                         }
                                     }
                                     Text(hit.text)
-                                        .font(.system(size: 12.5))
+                                        .wechatFont(13)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(2)
                                 }
@@ -983,7 +992,7 @@ struct GlobalSearchTabView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 10)
                             .contentShape(Rectangle())
-                            .onTapGesture {
+                            .actionButton("\(hit.chat_name), \(hit.time ?? ""), \(hit.text)") {
                                 selectedTab = .chats
                                 Task { await client.selectChat(hit.chat_name) }
                             }
@@ -1027,7 +1036,7 @@ struct SettingsTabView: View {
                 Spacer()
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
+            .frame(minHeight: 52)
             .background(WeChatTheme.headerBackground)
 
             Rectangle().fill(WeChatTheme.divider).frame(height: 1)
@@ -1131,7 +1140,7 @@ struct SettingsTabView: View {
                         .fixedSize()
                         Button("Reconnect") { client.connect(resetSeq: false) }
                             .buttonStyle(.borderedProminent)
-                            .tint(WeChatTheme.green)
+                            .tint(WeChatTheme.chatSelection)
                             .fixedSize()
                     }
                     HStack(spacing: 12) {
@@ -1271,7 +1280,7 @@ struct SettingsTabView: View {
                     Spacer()
                     Button("Close") { showQRSheet = false }
                         .buttonStyle(.borderedProminent)
-                        .tint(WeChatTheme.green)
+                        .tint(WeChatTheme.chatSelection)
                 }
             }
             .padding(20)

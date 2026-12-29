@@ -1053,6 +1053,7 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func loadCachedMessages(chatName: String) async {
+        let targetPid = selectedPid
         var items = [
             URLQueryItem(name: "chat_name", value: chatName),
             URLQueryItem(name: "limit", value: "60")
@@ -1065,7 +1066,7 @@ final class WeChatRelayClient: ObservableObject {
               let d = try? JSONSerialization.data(withJSONObject: raw),
               let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d),
               !parsed.isEmpty else { return }
-        if activeChat == chatName {
+        if activeChat == chatName, targetPid == selectedPid {
             messages = parsed
         }
     }
@@ -1101,12 +1102,15 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func selectChat(_ name: String) async {
+        let targetPid = selectedPid
+        if activeChat != name { messages = [] }
         activeChat = name
         quotedMessage = nil
         messageOffset = 0
         sendSubscribe(pid: selectedPid, activeChat: name)
         // Instant SQLite cache hydration first, then live WeChat sync
         await loadCachedMessages(chatName: name)
+        guard activeChat == name, selectedPid == targetPid else { return }
         await loadMessages(chatName: name, appendOlder: false)
     }
 
@@ -1233,10 +1237,12 @@ final class WeChatRelayClient: ObservableObject {
 
     func transcribeVoice(message: ChatMessage) async {
         guard let chat = activeChat else { return }
+        let targetPid = selectedPid
         let res = await invoke(tool: "transcribe_voice", args: [
             "chat_name": chat,
             "query": message.text
         ])
+        guard activeChat == chat, selectedPid == targetPid else { return }
         if let raw = res["messages"],
            let d = try? JSONSerialization.data(withJSONObject: raw),
            let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d) {
