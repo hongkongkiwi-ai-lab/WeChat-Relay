@@ -20,6 +20,7 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("UserNotifications")
             ]
-        )
+        ),
+        .testTarget(name: "WeChatDesktopTests", dependencies: ["WeChatDesktop"])
     ]
 )

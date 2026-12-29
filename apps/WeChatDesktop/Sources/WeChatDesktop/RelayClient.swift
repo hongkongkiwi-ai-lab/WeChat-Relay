@@ -99,7 +99,6 @@ final class WeChatRelayClient: ObservableObject {
     @Published var friendRequests: [FriendRequest] = []
     @Published var moments: [MomentItem] = []
     @Published var favorites: [FavoriteItem] = []
-    @Published var searchHits: [SearchHit] = []
     @Published var chatInfoLines: [String] = []
 
     @Published var quotedMessage: ChatMessage? = nil
@@ -117,6 +116,7 @@ final class WeChatRelayClient: ObservableObject {
     @Published var networkStatus: String = "Online"
     @Published var drafts: [String: String] = [:]
     @Published var relayProfiles: [RelayProfile] = []
+    @Published private(set) var loadingQR = false
     @Published var loginQRImage: NSImage? = nil
     @Published var loginState: String? = nil
 
@@ -554,9 +554,9 @@ final class WeChatRelayClient: ObservableObject {
         }
     }
 
-    private func isLocalRelayURL() -> Bool {
-        let lower = normalizedBaseURLString().lowercased()
-        return lower.contains("127.0.0.1") || lower.contains("localhost")
+    func isLocalRelayURL() -> Bool {
+        guard let host = URLComponents(string: normalizedBaseURLString())?.host else { return false }
+        return ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host.lowercased())
     }
 
     /// Auto-discover a running local WeChat Relay across ports 8765 and 8766 (http/https).
@@ -1056,6 +1056,7 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func loadCachedMessages(chatName: String) async {
+        let targetPid = selectedPid
         var items = [
             URLQueryItem(name: "chat_name", value: chatName),
             URLQueryItem(name: "limit", value: "60")
@@ -1068,12 +1069,12 @@ final class WeChatRelayClient: ObservableObject {
               let d = try? JSONSerialization.data(withJSONObject: raw),
               let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d),
               !parsed.isEmpty else { return }
-        if activeChat == chatName {
+        if activeChat == chatName, targetPid == selectedPid {
             messages = parsed
         }
     }
 
-    func searchCache(query: String) async {
+    func searchCache(query: String) async -> [SearchHit]? {
         var items = [
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "limit", value: "50")
@@ -1084,8 +1085,8 @@ final class WeChatRelayClient: ObservableObject {
         guard let obj = await cacheRequest(path: "/api/v1/cache/search", queryItems: items),
               let raw = obj["hits"],
               let d = try? JSONSerialization.data(withJSONObject: raw),
-              let parsed = try? JSONDecoder().decode([SearchHit].self, from: d) else { return }
-        searchHits = parsed
+              let parsed = try? JSONDecoder().decode([SearchHit].self, from: d) else { return nil }
+        return parsed
     }
 
     // MARK: High-Level Feature Actions
@@ -1107,6 +1108,8 @@ final class WeChatRelayClient: ObservableObject {
     }
 
     func selectChat(_ name: String) async {
+        let targetPid = selectedPid
+        if activeChat != name { messages = [] }
         activeChat = name
         quotedMessage = nil
         isMultiSelectMode = false
@@ -1118,6 +1121,7 @@ final class WeChatRelayClient: ObservableObject {
         sendSubscribe(pid: selectedPid, activeChat: name)
         // Instant SQLite cache hydration first, then live WeChat sync
         await loadCachedMessages(chatName: name)
+        guard activeChat == name, selectedPid == targetPid else { return }
         await loadMessages(chatName: name, appendOlder: false)
     }
 
@@ -1250,10 +1254,12 @@ final class WeChatRelayClient: ObservableObject {
 
     func transcribeVoice(message: ChatMessage) async {
         guard let chat = activeChat else { return }
+        let targetPid = selectedPid
         let res = await invoke(tool: "transcribe_voice", args: [
             "chat_name": chat,
             "query": message.text
         ])
+        guard activeChat == chat, selectedPid == targetPid else { return }
         if let raw = res["messages"],
            let d = try? JSONSerialization.data(withJSONObject: raw),
            let parsed = try? JSONDecoder().decode([ChatMessage].self, from: d) {
@@ -1399,13 +1405,14 @@ final class WeChatRelayClient: ObservableObject {
         }
     }
 
-    func globalSearch(query: String) async {
+    func globalSearch(query: String) async -> [SearchHit]? {
         let res = await invoke(tool: "search_chat_messages", args: ["query": query, "limit": 30])
         if let raw = res["hits"],
            let d = try? JSONSerialization.data(withJSONObject: raw),
            let parsed = try? JSONDecoder().decode([SearchHit].self, from: d) {
-            searchHits = parsed
+            return parsed
         }
+        return nil
     }
 }
 
@@ -1615,6 +1622,11 @@ extension WeChatRelayClient {
     }
 
     func fetchLoginQR() async {
+        guard !loadingQR else { return }
+        loadingQR = true
+        loginQRImage = nil
+        loginState = nil
+        defer { loadingQR = false }
         let res = await invoke(tool: "get_login_qr", args: [:])
         if let state = res["login_state"] as? String {
             loginState = state
@@ -1624,7 +1636,7 @@ extension WeChatRelayClient {
            let img = NSImage(data: data) {
             loginQRImage = img
         } else if let err = res["error"] as? String {
-            lastError = err
+            loginState = err
         }
     }
 }

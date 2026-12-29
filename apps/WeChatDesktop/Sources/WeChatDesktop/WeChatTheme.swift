@@ -7,8 +7,8 @@ import SwiftUI
 @MainActor
 final class WeChatDisplaySettings: ObservableObject {
     static let shared = WeChatDisplaySettings()
-    static let minScale: CGFloat = 0.85
-    static let maxScale: CGFloat = 1.40
+    static let minScale: CGFloat = 0.80
+    static let maxScale: CGFloat = 2.00
     static let step: CGFloat = 0.10
 
     @Published var fontScale: CGFloat {
@@ -72,6 +72,14 @@ struct WeChatScaledFontModifier: ViewModifier {
 }
 
 extension View {
+    func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            self.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
     func wechatFont(_ size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
         modifier(WeChatScaledFontModifier(size: size, weight: weight, design: design))
     }
@@ -148,30 +156,57 @@ enum WeChatTheme {
     static let green = Color(red: 0.027, green: 0.757, blue: 0.376)
     static let greenHover = Color(red: 0.024, green: 0.678, blue: 0.337)
 
-    /// Official unread badge red (#FA5151)
-    static let badgeRed = Color(red: 0.980, green: 0.318, blue: 0.318)
+    /// Contrast for white counts on unread badges.
+    static let badgeRed = Color(red: 0.79, green: 0.14, blue: 0.20)
 
-    /// Official Moments / link blue (#576B95)
-    static let linkBlue = Color(red: 0.341, green: 0.420, blue: 0.584)
+    static let linkBlue = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.62, green: 0.78, blue: 1, alpha: 1)
+            : NSColor(srgbRed: 0.17, green: 0.31, blue: 0.55, alpha: 1)
+    })
 
-    /// Left icon rail background (always dark like official macOS WeChat)
+    // Solid backgrounds keep white monograms legible in both appearances.
+    static let avatarColors = [
+        Color(red: 0.12, green: 0.38, blue: 0.70),
+        Color(red: 0.03, green: 0.44, blue: 0.30),
+        Color(red: 0.68, green: 0.31, blue: 0.10),
+        Color(red: 0.43, green: 0.30, blue: 0.73),
+        Color(red: 0.68, green: 0.22, blue: 0.39),
+        Color(red: 0.08, green: 0.42, blue: 0.45),
+        Color(red: 0.29, green: 0.36, blue: 0.68),
+    ]
+
+    static let chatSelection = Color(red: 0.0, green: 0.45, blue: 0.28)
+    static let actionText = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.26, green: 0.86, blue: 0.61, alpha: 1)
+            : NSColor(srgbRed: 0.0, green: 0.39, blue: 0.23, alpha: 1)
+    })
+
+    static let metadata = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(white: 0.76, alpha: 1)
+            : NSColor(white: 0.34, alpha: 1)
+    })
+
+    /// Left icon rail background
     static let railBackground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.11, green: 0.11, blue: 0.11, alpha: 1)
+            ? NSColor(red: 0.255, green: 0.26, blue: 0.265, alpha: 1)
             : NSColor(red: 0.18, green: 0.18, blue: 0.18, alpha: 1)
     })
 
-    /// Sidebar chat list background (#ECECEC light / #1E1E1E dark)
+    /// Sidebar chat list background
     static let sidebarBackground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.145, green: 0.145, blue: 0.145, alpha: 1)
+            ? NSColor(red: 0.18, green: 0.18, blue: 0.185, alpha: 1)
             : NSColor(red: 0.933, green: 0.933, blue: 0.933, alpha: 1)
     })
 
     /// Sidebar search bar fill
     static let searchFieldBackground = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.21, green: 0.21, blue: 0.21, alpha: 1)
+            ? NSColor(red: 0.27, green: 0.27, blue: 0.28, alpha: 1)
             : NSColor(red: 0.886, green: 0.886, blue: 0.886, alpha: 1)
     })
 
@@ -185,14 +220,14 @@ enum WeChatTheme {
     /// Pinned chat row tint
     static let pinnedRow = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.17, green: 0.17, blue: 0.17, alpha: 1)
+            ? NSColor(red: 0.23, green: 0.23, blue: 0.24, alpha: 1)
             : NSColor(red: 0.90, green: 0.90, blue: 0.90, alpha: 1)
     })
 
-    /// Main chat canvas background (#F5F5F5 light / #191919 dark)
+    /// Main chat canvas background
     static let chatCanvas = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.10, green: 0.10, blue: 0.10, alpha: 1)
+            ? NSColor(red: 0.12, green: 0.12, blue: 0.125, alpha: 1)
             : NSColor(red: 0.961, green: 0.961, blue: 0.961, alpha: 1)
     })
 
@@ -203,10 +238,10 @@ enum WeChatTheme {
             : NSColor(red: 0.961, green: 0.961, blue: 0.961, alpha: 1)
     })
 
-    /// Self message bubble (#95EC69 light / #3EB575 dark)
+    /// Self message bubble
     static let selfBubble = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(red: 0.243, green: 0.710, blue: 0.459, alpha: 1)
+            ? NSColor(red: 0.20, green: 0.81, blue: 0.56, alpha: 1)
             : NSColor(red: 0.584, green: 0.925, blue: 0.412, alpha: 1)
     })
 
@@ -325,20 +360,12 @@ struct WeChatAvatar: View {
 
     private var color: Color {
         if let customColor { return customColor }
-        let palette: [Color] = [
-            Color(red: 0.18, green: 0.56, blue: 0.92),
-            Color(red: 0.03, green: 0.72, blue: 0.44),
-            Color(red: 0.93, green: 0.52, blue: 0.22),
-            Color(red: 0.55, green: 0.40, blue: 0.85),
-            Color(red: 0.86, green: 0.34, blue: 0.49),
-            Color(red: 0.16, green: 0.68, blue: 0.68),
-            Color(red: 0.35, green: 0.46, blue: 0.82),
-        ]
+        let palette = WeChatTheme.avatarColors
         var hash = 5381
         for scalar in name.unicodeScalars {
             hash = ((hash << 5) &+ hash) &+ Int(scalar.value)
         }
-        return palette[abs(hash) % palette.count]
+        return palette[Int(hash.magnitude % UInt(palette.count))]
     }
 
     private var initials: String {
@@ -358,13 +385,7 @@ struct WeChatAvatar: View {
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [color, color.opacity(0.82)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(color)
                     Text(initials)
                         .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)

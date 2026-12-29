@@ -7,8 +7,10 @@ import UniformTypeIdentifiers
 struct ChatListSidebar: View {
     @ObservedObject var client: WeChatRelayClient
     @Binding var searchText: String
-    @Binding var selectedTab: AppTab
+    let compactRows: Bool
+    @FocusState private var searching: Bool
     @State private var unreadOnly = false
+    @State private var deletingChat: String?
     @State private var showCreateGroupSheet = false
     @State private var showAddContactSheet = false
 
@@ -28,30 +30,35 @@ struct ChatListSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Official top search bar + "+" quick action button (52pt height aligned with detail header)
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                        .font(.system(size: 12))
+                        .font(.system(size: 14))
+                        .accessibilityHidden(true)
                     TextField("Search", text: $searchText)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
+                        .wechatFont(14)
+                        .focused($searching)
+                        .accessibilityLabel("Search chats")
+                        .onExitCommand { searchText = ""; searching = false }
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
+                                .font(.system(size: 14))
+                                .frame(width: 24, height: 24)
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear chat search")
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(WeChatTheme.searchFieldBackground)
-                .cornerRadius(4)
+                .frame(minHeight: 32)
+                .background(WeChatTheme.searchFieldBackground, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(searching ? Color.accentColor : .clear, lineWidth: 2))
 
                 // Official "+" button for New Group Chat / Add Contacts / Filter Unread
                 Menu {
@@ -81,20 +88,18 @@ struct ChatListSidebar: View {
                         Label("Refresh Chats", systemImage: "arrow.clockwise")
                     }
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.75))
-                        .frame(width: 26, height: 26)
-                        .background(WeChatTheme.searchFieldBackground)
-                        .cornerRadius(4)
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 19))
+                        .frame(width: 30, height: 32)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("Start Group Chat / Add Contacts")
+                .accessibilityLabel("Chat actions")
+                .help("New group, add contacts, filter or refresh chats")
             }
             .padding(.horizontal, 12)
-            .frame(height: 52)
+            .frame(minHeight: 52)
             .background(WeChatTheme.sidebarBackground)
 
             Rectangle()
@@ -106,7 +111,7 @@ struct ChatListSidebar: View {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(WeChatTheme.green)
+                        .foregroundStyle(WeChatTheme.actionText)
                     Text("Unread Chats Only")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -117,66 +122,86 @@ struct ChatListSidebar: View {
                     }
                     .font(.system(size: 11))
                     .buttonStyle(.borderless)
-                    .foregroundStyle(WeChatTheme.green)
+                    .foregroundStyle(WeChatTheme.actionText)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
                 .background(WeChatTheme.pinnedRow)
             }
 
-            // Chat list
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(sortedChats) { chat in
-                        ChatRowView(chat: chat, isSelected: client.activeChat == chat.name)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                Task { await client.selectChat(chat.name) }
+            List(sortedChats, selection: Binding<String?>(
+                get: { client.activeChat },
+                set: { name in
+                    guard let name, name != client.activeChat else { return }
+                    Task { await client.selectChat(name) }
+                }
+            )) { chat in
+                ChatRowView(chat: chat, isSelected: client.activeChat == chat.name, compact: compactRows)
+                    .tag(chat.id)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .contextMenu {
+                        Button(chat.pinned ? "Unpin" : "Sticky on Top") {
+                            Task {
+                                await client.manageChatSession(
+                                    chatName: chat.name,
+                                    action: chat.pinned ? "unpin" : "pin"
+                                )
                             }
-                            .contextMenu {
-                                Button(chat.pinned ? "Unpin" : "Sticky on Top") {
-                                    Task {
-                                        await client.manageChatSession(
-                                            chatName: chat.name,
-                                            action: chat.pinned ? "unpin" : "pin"
-                                        )
-                                    }
-                                }
-                                Button(chat.muted ? "Unmute Notifications" : "Mute Notifications") {
-                                    Task {
-                                        await client.manageChatSession(
-                                            chatName: chat.name,
-                                            action: chat.muted ? "unmute" : "mute"
-                                        )
-                                    }
-                                }
-                                Button(chat.unread ? "Mark as Read" : "Mark as Unread") {
-                                    Task {
-                                        await client.manageChatSession(
-                                            chatName: chat.name,
-                                            action: chat.unread ? "mark_read" : "mark_unread"
-                                        )
-                                    }
-                                }
-                                Divider()
-                                Button("Hide Chat") {
-                                    Task { await client.manageChatSession(chatName: chat.name, action: "hide") }
-                                }
-                                Button("Delete Chat", role: .destructive) {
-                                    Task { await client.manageChatSession(chatName: chat.name, action: "delete") }
-                                }
+                        }
+                        Button(chat.muted ? "Unmute Notifications" : "Mute Notifications") {
+                            Task {
+                                await client.manageChatSession(
+                                    chatName: chat.name,
+                                    action: chat.muted ? "unmute" : "mute"
+                                )
                             }
+                        }
+                        Button(chat.unread ? "Mark as Read" : "Mark as Unread") {
+                            Task {
+                                await client.manageChatSession(
+                                    chatName: chat.name,
+                                    action: chat.unread ? "mark_read" : "mark_unread"
+                                )
+                            }
+                        }
+                        Divider()
+                        Button("Hide Chat") {
+                            Task { await client.manageChatSession(chatName: chat.name, action: "hide") }
+                        }
+                        Button("Delete Chat", role: .destructive) {
+                            deletingChat = chat.name
+                        }
                     }
+            }
+            .listStyle(.plain)
+            .contentMargins(.horizontal, 0, for: .scrollContent)
+            .scrollContentBackground(.hidden)
+            .accessibilityLabel("Chats")
+            .overlay {
+                if sortedChats.isEmpty {
+                    Text(searchText.isEmpty ? (unreadOnly ? "No unread chats" : "No chats loaded") : "No matching chats")
+                        .wechatFont(14)
+                        .foregroundStyle(WeChatTheme.metadata)
+                        .multilineTextAlignment(.center)
+                        .padding()
                 }
             }
             .background(WeChatTheme.sidebarBackground)
         }
         .background(WeChatTheme.sidebarBackground)
+        .confirmationDialog("Delete chat?", isPresented: Binding(
+            get: { deletingChat != nil }, set: { if !$0 { deletingChat = nil } }
+        ), presenting: deletingChat) { name in
+            Button("Delete chat with \(name)", role: .destructive) {
+                Task { await client.manageChatSession(chatName: name, action: "delete") }
+            }
+        }
         .sheet(isPresented: $showCreateGroupSheet) {
-            QuickCreateGroupSheet(client: client, isPresented: $showCreateGroupSheet)
+            QuickContactSheet(client: client, action: .group)
         }
         .sheet(isPresented: $showAddContactSheet) {
-            QuickAddContactSheet(client: client, isPresented: $showAddContactSheet)
+            QuickContactSheet(client: client, action: .add)
         }
     }
 }
@@ -184,18 +209,20 @@ struct ChatListSidebar: View {
 struct ChatRowView: View {
     let chat: ChatSession
     let isSelected: Bool
+    let compact: Bool
+
+    @Environment(\.wechatFontScale) private var scale
 
     private var rowBackground: Color {
-        if isSelected { return WeChatTheme.selectedRow }
+        if isSelected { return WeChatTheme.chatSelection }
         if chat.pinned { return WeChatTheme.pinnedRow }
-        return Color.clear
+        return WeChatTheme.sidebarBackground
     }
 
     var body: some View {
-        HStack(spacing: 11) {
-            // Official 40×40 4pt-radius avatar + red unread pill/dot
+        HStack(spacing: compact ? 6 : 11) {
             ZStack(alignment: .topTrailing) {
-                WeChatAvatar(name: chat.name, size: 40, cornerRadius: 4)
+                WeChatAvatar(name: chat.name, size: compact ? 30 : min(50, max(40, 44 * scale)), cornerRadius: 7)
                 if chat.unread {
                     if chat.muted {
                         Circle()
@@ -216,58 +243,59 @@ struct ChatRowView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(chat.name)
-                        .wechatFont(13.5, weight: .regular)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let t = chat.time, !t.isEmpty {
-                        Text(t)
-                            .wechatFont(10.5)
-                            .foregroundStyle(.secondary.opacity(0.8))
+                        .wechatFont(16, weight: .medium)
+                        .lineLimit(compact ? 2 : 1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 0)
+                    if !compact, let time = chat.time, !time.isEmpty {
+                        ViewThatFits(in: .horizontal) {
+                            Text(time).wechatFont(12).fixedSize()
+                            Color.clear.frame(width: 0, height: 0)
+                        }
+                        .foregroundStyle(isSelected ? .white : WeChatTheme.metadata)
                     }
                 }
 
-                HStack(spacing: 3) {
-                    if chat.mentioned_me {
-                        Text("[You were mentioned]")
-                            .wechatFont(11.5, weight: .medium)
-                            .foregroundStyle(WeChatTheme.badgeRed)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    if chat.has_draft {
-                        Text("[Draft]")
-                            .wechatFont(11.5, weight: .medium)
-                            .foregroundStyle(WeChatTheme.badgeRed)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
+                HStack(spacing: 4) {
+                    if chat.mentioned_me { Image(systemName: "at") }
+                    if chat.has_draft { Image(systemName: "pencil") }
                     Text(chat.preview ?? "")
-                        .wechatFont(11.5)
-                        .foregroundStyle(.secondary)
+                        .wechatFont(14)
                         .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if chat.muted {
-                        Image(systemName: "bell.slash")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary.opacity(0.65))
-                    }
+                    Spacer(minLength: 0)
+                    if chat.pinned { Image(systemName: "pin.fill") }
+                    if chat.muted { Image(systemName: "bell.slash") }
                 }
+                .font(.system(size: 12))
+                .foregroundStyle(isSelected ? .white : WeChatTheme.metadata)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .foregroundStyle(isSelected ? Color.white : Color.primary)
+        .padding(.horizontal, compact ? 6 : 12)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(rowBackground)
+        .listRowBackground(rowBackground)
+        .overlay(alignment: .leading) {
+            if isSelected { Capsule().fill(.white).frame(width: 3, height: 26) }
+        }
+        .overlay(alignment: .bottom) {
+            Divider().padding(.leading, compact ? 42 : 68)
+        }
+        .contentShape(Rectangle())
+        .help([chat.name, chat.time, chat.preview].compactMap { $0 }.joined(separator: "\n"))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(chat.name)
         .accessibilityValue([
             chat.unread ? "\(chat.unread_count ?? 1) unread" : nil,
             chat.pinned ? "Pinned" : nil,
             chat.muted ? "Muted" : nil,
-            chat.preview
+            chat.mentioned_me ? "Mentioned you" : nil,
+            chat.has_draft ? "Draft" : nil,
+            chat.time, chat.preview
         ].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -279,12 +307,17 @@ struct ChatDetailView: View {
     @ObservedObject var client: WeChatRelayClient
     @StateObject private var recorder = VoiceRecorder()
     @StateObject private var audioPlayer = AudioPlaybackController.shared
+    @Environment(\.wechatFontScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var composing: Bool
     @State private var draftText = ""
     @State private var showStickerPopover = false
     @State private var showInfoDrawer = false
     @State private var showChatHistoryPopover = false
     @State private var forwardTargetMessages: [ChatMessage] = []
     @State private var showForwardSheet = false
+    @State private var confirmingDeletion = false
+    @State private var deletingMessage: ChatMessage?
     @State private var forwardSearch = ""
     @State private var forwardSelectedChats: Set<String> = []
     @State private var forwardManualInput = ""
@@ -341,19 +374,20 @@ struct ChatDetailView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        GeometryReader { proxy in
             VStack(spacing: 0) {
                 if let chatName = client.activeChat {
-                    // Official 52pt Chat Header Bar
                     HStack(spacing: 8) {
                         Text(chatName)
-                            .font(.system(size: 15.5, weight: .medium))
+                            .wechatFont(17, weight: .semibold)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .help(chatName)
+                            .accessibilityAddTraits(.isHeader)
                         if client.isLoadingMessages {
                             ProgressView()
                                 .controlSize(.small)
-                                .scaleEffect(0.7)
+                                .accessibilityLabel("Loading messages")
                         }
                         Spacer()
                         Button {
@@ -366,7 +400,9 @@ struct ChatDetailView: View {
                                 .frame(width: 28, height: 28)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(client.isMultiSelectMode ? "Exit selection" : "Select messages")
+                        .accessibilityAddTraits(client.isMultiSelectMode ? .isSelected : [])
                         .help(client.isMultiSelectMode ? "Exit Multi-Select" : "Select Messages")
 
                         Button {
@@ -381,30 +417,31 @@ struct ChatDetailView: View {
                                 .frame(width: 28, height: 28)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Chat info")
                         .help("Chat Info")
+                        .popover(isPresented: $showInfoDrawer) {
+                            ChatInfoDrawerView(client: client, isPresented: $showInfoDrawer)
+                                .frame(width: 320, height: min(580, proxy.size.height))
+                        }
                     }
                     .padding(.horizontal, 20)
-                    .frame(height: 52)
+                    .frame(minHeight: 52)
                     .background(WeChatTheme.headerBackground)
 
-                    Rectangle()
-                        .fill(WeChatTheme.divider)
-                        .frame(height: 1)
+                    WeChatTheme.divider.frame(height: 1)
 
                     // Message Canvas
                     messageCanvasView(chatName: chatName)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 0)
-                            .stroke(WeChatTheme.green, lineWidth: isDropTargeted ? 2.5 : 0)
-                    )
-                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                        handleDroppedFiles(providers)
-                    }
-
-                    Rectangle()
-                        .fill(WeChatTheme.divider)
-                        .frame(height: 1)
+                        .overlay {
+                            if isDropTargeted {
+                                Rectangle().strokeBorder(WeChatTheme.green, lineWidth: 2.5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                            handleDroppedFiles(providers)
+                        }
 
                     // Quoted Reply Preview Banner
                     if let q = client.quotedMessage {
@@ -414,122 +451,30 @@ struct ChatDetailView: View {
                                 .frame(width: 2.5, height: 18)
                                 .cornerRadius(1.5)
                             Text("\(q.sender_name ?? (q.sender == "SELF" ? "Me" : chatName)): \(q.text)")
-                                .font(.system(size: 11.5))
+                                .wechatFont(12)
                                 .lineLimit(1)
+                                .help(q.text)
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button {
                                 client.quotedMessage = nil
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 13))
+                                    .font(.system(size: 15))
+                                    .frame(width: 26, height: 26)
                                     .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Cancel reply")
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 6)
                         .background(WeChatTheme.headerBackground)
                     }
 
-                    // Official WeChat Composer Toolbar (Smiley, Folder, Photo, Chat History, Mic)
-                    HStack(spacing: 16) {
-                        Button {
-                            showStickerPopover.toggle()
-                        } label: {
-                            Image(systemName: "face.smiling")
-                                .font(.system(size: 17))
-                                .foregroundStyle(.primary.opacity(0.65))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Stickers & Emojis")
-                        .popover(isPresented: $showStickerPopover, arrowEdge: .top) {
-                            StickerPickerPopover(client: client, isPresented: $showStickerPopover)
-                        }
-
-                        Button {
-                            pickAndSendFile(imagesOnly: false)
-                        } label: {
-                            Image(systemName: "folder")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.primary.opacity(0.65))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Send File")
-
-                        Button {
-                            pickAndSendFile(imagesOnly: true)
-                        } label: {
-                            Image(systemName: "photo")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.primary.opacity(0.65))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Send Image / Video")
-
-                        Button {
-                            pasteClipboardImage()
-                        } label: {
-                            Image(systemName: "doc.on.clipboard")
-                                .font(.system(size: 15.5))
-                                .foregroundStyle(.primary.opacity(0.65))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Paste & Send Clipboard Image (Cmd+Shift+V)")
-                        .keyboardShortcut("v", modifiers: [.command, .shift])
-
-                        Button {
-                            showChatHistoryPopover.toggle()
-                        } label: {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.primary.opacity(0.65))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Chat History")
-                        .popover(isPresented: $showChatHistoryPopover, arrowEdge: .top) {
-                            InChatHistoryPopover(client: client, chatName: chatName)
-                        }
-
-                        Button {
-                            toggleVoiceRecording()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(recorder.isRecording ? WeChatTheme.badgeRed : .primary.opacity(0.65))
-                                if recorder.isRecording {
-                                    Text("\(recorder.recordingSeconds)s · Stop")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(WeChatTheme.badgeRed)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Record & Send Voice Message")
-
-                        Spacer()
-
-                        Button {
-                            Task { await client.loadMessages(chatName: chatName, appendOlder: false) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 13.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Sync Messages")
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 10)
-                    .padding(.bottom, 4)
-                    .background(WeChatTheme.headerBackground)
-
                     // Multi-Select Batch Action Bar
                     if client.isMultiSelectMode {
-                        HStack(spacing: 14) {
+                        HStack(spacing: 8) {
                             Text("\(client.selectedMessageIds.count) selected")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
@@ -547,19 +492,12 @@ struct ChatDetailView: View {
                                     .font(.system(size: 12, weight: .medium))
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(WeChatTheme.green)
+                            .tint(WeChatTheme.chatSelection)
                             .controlSize(.small)
                             .disabled(client.selectedMessageIds.isEmpty)
 
                             Button(role: .destructive) {
-                                let chosen = client.messages.filter { client.selectedMessageIds.contains($0.id) }
-                                Task {
-                                    for m in chosen {
-                                        await client.deleteMessage(m)
-                                    }
-                                    client.selectedMessageIds.removeAll()
-                                    client.isMultiSelectMode = false
-                                }
+                                confirmingDeletion = true
                             } label: {
                                 Label("Delete", systemImage: "trash")
                                     .font(.system(size: 12, weight: .medium))
@@ -575,118 +513,44 @@ struct ChatDetailView: View {
                             .buttonStyle(.borderless)
                             .font(.system(size: 12))
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 8)
-                        .background(WeChatTheme.subtleSurface)
-                    }
-
-                    // Interactive @Mention Autocomplete Bar
-                    if !mentionCandidates.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(mentionCandidates, id: \.self) { name in
-                                    Button {
-                                        insertMention(name)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            WeChatAvatar(name: name, size: 18, cornerRadius: 3)
-                                            Text("@\(name)")
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundStyle(.primary)
-                                        }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(WeChatTheme.surface)
-                                        .cornerRadius(6)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(WeChatTheme.divider, lineWidth: 1)
-                                        )
+                        .confirmationDialog("Delete selected messages?", isPresented: $confirmingDeletion) {
+                            Button("Delete \(client.selectedMessageIds.count) Messages", role: .destructive) {
+                                let chosen = client.messages.filter { client.selectedMessageIds.contains($0.id) }
+                                Task {
+                                    for m in chosen {
+                                        await client.deleteMessage(m)
                                     }
-                                    .buttonStyle(.plain)
+                                    client.selectedMessageIds.removeAll()
+                                    client.isMultiSelectMode = false
                                 }
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 6)
                         }
+                        .padding(10)
                         .background(WeChatTheme.subtleSurface)
+                    } else {
+                        composerWithMentions(chatName: chatName, size: proxy.size)
                     }
-
-                    // Official Borderless Text Composer + Bottom-Right Send Button
-                    VStack(spacing: 0) {
-                        TextEditor(text: $draftText)
-                            .wechatFont(13.5)
-                            .frame(minHeight: 72, maxHeight: 140)
-                            .scrollContentBackground(.hidden)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 4)
-                            .accessibilityLabel("Message input for \(chatName)")
-                            .onKeyPress(.return, phases: .down) { keyPress in
-                                if keyPress.modifiers.contains(.shift) {
-                                    return .ignored
-                                }
-                                sendDraft()
-                                return .handled
-                            }
-
-                        HStack {
-                            Spacer()
-                            Button {
-                                sendDraft()
-                            } label: {
-                                Text("Send (S)")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(
-                                        draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                            ? Color.secondary
-                                            : WeChatTheme.green
-                                    )
-                                    .padding(.horizontal, 20)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                            ? WeChatTheme.searchFieldBackground
-                                            : WeChatTheme.searchFieldBackground
-                                    )
-                                    .cornerRadius(4)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 12)
-                        .padding(.top, 2)
-                    }
-                    .background(WeChatTheme.headerBackground)
                 } else {
-                    // Distinct WeChat Relay Empty State (branded teal-emerald relay emblem)
-                    VStack(spacing: 14) {
-                        WeChatRelayLogoView(size: 64)
-                            .opacity(0.88)
-                        Text("WeChat Relay")
-                            .wechatFont(15, weight: .semibold)
-                            .foregroundStyle(.primary.opacity(0.75))
-                        Text(client.statusMessage)
-                            .wechatFont(12)
-                            .foregroundStyle(.secondary.opacity(0.75))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(WeChatTheme.chatCanvas)
+                    emptyWorkspace
                 }
             }
-
-            // Official Slide-Over Right-Side Chat Info Drawer
-            if showInfoDrawer, client.activeChat != nil {
-                Rectangle()
-                    .fill(WeChatTheme.divider)
-                    .frame(width: 1)
-                ChatInfoDrawerView(client: client, isPresented: $showInfoDrawer)
-                    .frame(width: 280)
-                    .transition(.move(edge: .trailing))
+        }
+        .onExitCommand {
+            if client.isMultiSelectMode {
+                client.isMultiSelectMode = false
+                client.selectedMessageIds.removeAll()
+            } else {
+                client.quotedMessage = nil
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: showInfoDrawer)
+        .onAppear { draftText = client.activeChat.map { client.draft(for: $0) } ?? "" }
         .onChange(of: client.activeChat) { oldChat, newChat in
+            showInfoDrawer = false
+            deletingMessage = nil
+            confirmingDeletion = false
+            showChatHistoryPopover = false
+            client.isMultiSelectMode = false
+            client.selectedMessageIds.removeAll()
             if let oldChat {
                 client.setDraft(draftText, for: oldChat)
             }
@@ -697,18 +561,27 @@ struct ChatDetailView: View {
                 client.setDraft(newValue, for: active)
             }
         }
+        .confirmationDialog("Delete message?", isPresented: Binding(
+            get: { deletingMessage != nil }, set: { if !$0 { deletingMessage = nil } }
+        ), presenting: deletingMessage) { message in
+            Button("Delete Message", role: .destructive) {
+                Task { await client.deleteMessage(message) }
+            }
+        } message: { message in
+            Text(String(message.text.prefix(100)))
+        }
         .sheet(isPresented: $showForwardSheet) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text(forwardTargetMessages.count > 1
                         ? "Forward \(forwardTargetMessages.count) Messages"
                         : "Forward Message")
-                        .font(.headline)
+                        .wechatFont(16, weight: .semibold)
                     Spacer()
                     if !forwardSelectedChats.isEmpty {
                         Text("\(forwardSelectedChats.count) selected")
-                            .font(.caption)
-                            .foregroundStyle(WeChatTheme.green)
+                            .wechatFont(12)
+                            .foregroundStyle(WeChatTheme.actionText)
                     }
                 }
 
@@ -716,7 +589,7 @@ struct ChatDetailView: View {
                     Text(forwardTargetMessages.count > 1
                         ? "\(first.text) (+\(forwardTargetMessages.count - 1) more)"
                         : first.text)
-                        .font(.caption)
+                        .wechatFont(12)
                         .lineLimit(2)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -728,9 +601,9 @@ struct ChatDetailView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    TextField("Search chats or contacts...", text: $forwardSearch)
+                    TextField("Search chats or contacts…", text: $forwardSearch)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
+                        .wechatFont(13)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -753,7 +626,7 @@ struct ChatDetailView: View {
                                         .foregroundStyle(isPicked ? WeChatTheme.green : .secondary)
                                     WeChatAvatar(name: name, size: 26, cornerRadius: 4)
                                     Text(name)
-                                        .font(.system(size: 13))
+                                        .wechatFont(14)
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
                                     Spacer()
@@ -765,20 +638,24 @@ struct ChatDetailView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(name)
+                            .accessibilityAddTraits(isPicked ? .isSelected : [])
                         }
                     }
                 }
-                .frame(height: 200)
+                .frame(minHeight: 100, idealHeight: 200, maxHeight: 280)
 
-                TextField("Or type recipient names (comma-separated)", text: $forwardManualInput)
+                TextField("Other recipients, separated by commas", text: $forwardManualInput)
+                    .accessibilityHint("Separate names with commas")
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
+                    .wechatFont(12)
 
                 HStack {
                     Button("Cancel") {
                         showForwardSheet = false
                         forwardTargetMessages = []
                     }
+                    .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button("Send") {
                         var targets = Array(forwardSelectedChats)
@@ -801,12 +678,12 @@ struct ChatDetailView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(WeChatTheme.green)
+                    .tint(WeChatTheme.chatSelection)
                     .disabled(forwardSelectedChats.isEmpty && forwardManualInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .padding(20)
-            .frame(minWidth: 400, idealWidth: 420, minHeight: 380)
+            .frame(width: 440, height: 460)
         }
         .sheet(isPresented: Binding(
             get: { lightboxImage != nil },
@@ -816,20 +693,160 @@ struct ChatDetailView: View {
                 VStack(spacing: 0) {
                     HStack {
                         Text("Image Preview")
-                            .font(.headline)
+                            .wechatFont(16, weight: .semibold)
                         Spacer()
                         Button("Close") { lightboxImage = nil }
+                            .keyboardShortcut(.cancelAction)
                     }
                     .padding(12)
                     Divider()
                     Image(nsImage: img)
                         .resizable()
                         .scaledToFit()
+                        .accessibilityLabel("Chat image")
                         .frame(minWidth: 420, maxWidth: 820, minHeight: 320, maxHeight: 680)
                         .padding(12)
                 }
             }
         }
+    }
+
+    private func composer(chatName: String, size: CGSize) -> some View {
+        let empty = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 4) {
+            TextEditor(text: $draftText)
+                .wechatFont(16)
+                .frame(height: ChatLayout.editorHeight(available: size.height, scale: scale))
+                .scrollContentBackground(.hidden)
+                .focused($composing)
+                .accessibilityLabel("Message to \(chatName)")
+                .accessibilityHint("Return sends. Shift Return inserts a new line.")
+                .onKeyPress(.return, phases: .down) { keyPress in
+                    if keyPress.modifiers.contains(.shift) { return .ignored }
+                    sendDraft()
+                    return .handled
+                }
+
+            HStack(spacing: size.width < 430 ? 2 : 8) {
+                iconButton("Stickers and emoji", "face.smiling") { showStickerPopover.toggle() }
+                    .popover(isPresented: $showStickerPopover, arrowEdge: .top) {
+                        StickerPickerPopover(client: client, isPresented: $showStickerPopover)
+                    }
+
+                if recorder.isRecording {
+                    Text("Recording · \(recorder.recordingSeconds)s")
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                } else {
+                    iconButton("Send file", "folder") { pickAndSendFile(imagesOnly: false) }
+                    iconButton("Send image or video", "photo") { pickAndSendFile(imagesOnly: true) }
+                    iconButton("Paste and send clipboard image or file", "doc.on.clipboard", action: pasteClipboardImage)
+                        .keyboardShortcut("v", modifiers: [.command, .shift])
+                    iconButton("Chat history", "clock.arrow.circlepath") { showChatHistoryPopover.toggle() }
+                        .popover(isPresented: $showChatHistoryPopover, arrowEdge: .top) {
+                            InChatHistoryPopover(client: client, chatName: chatName)
+                        }
+                }
+                iconButton(recorder.isRecording ? "Stop and send voice message" : "Record voice message",
+                           recorder.isRecording ? "stop.circle.fill" : "mic", action: toggleVoiceRecording)
+                Spacer(minLength: 2)
+                iconButton("Sync messages", "arrow.clockwise") {
+                    Task { await client.loadMessages(chatName: chatName, appendOlder: false) }
+                }
+                .disabled(client.isLoadingMessages)
+
+                Button(action: sendDraft) {
+                    Text("Send")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(empty ? Color.primary : Color.white)
+                        .frame(width: 62, height: 30)
+                        .background(empty ? WeChatTheme.searchFieldBackground : WeChatTheme.chatSelection,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .disabled(empty)
+                .keyboardShortcut(.return, modifiers: .command)
+                .help("Send message (⌘Return)")
+            }
+        }
+        .padding(8)
+        .background(WeChatTheme.headerBackground)
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(composing ? Color.accentColor : Color.secondary.opacity(0.55), lineWidth: composing ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .padding(8)
+        .background(WeChatTheme.chatCanvas)
+    }
+
+    private func iconButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17))
+                .foregroundStyle(WeChatTheme.metadata)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title)
+    }
+
+    @ViewBuilder
+    private func composerWithMentions(chatName: String, size: CGSize) -> some View {
+        // Interactive @Mention Autocomplete Bar
+        if !mentionCandidates.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(mentionCandidates, id: \.self) { name in
+                        Button {
+                            insertMention(name)
+                        } label: {
+                            HStack(spacing: 5) {
+                                WeChatAvatar(name: name, size: 18, cornerRadius: 3)
+                                Text("@\(name)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(WeChatTheme.surface)
+                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(WeChatTheme.divider, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .background(WeChatTheme.subtleSurface)
+        }
+
+        composer(chatName: chatName, size: size)
+    }
+
+    private var emptyWorkspace: some View {
+        // Distinct WeChat Relay Empty State (branded teal-emerald relay emblem)
+        VStack(spacing: 14) {
+            WeChatRelayLogoView(size: 64)
+                .opacity(0.88)
+            Text("WeChat Relay")
+                .wechatFont(15, weight: .semibold)
+                .foregroundStyle(.primary.opacity(0.75))
+            Text(client.isConnected ? "Select a chat to read messages." : client.statusMessage)
+                .wechatFont(13)
+                .foregroundStyle(WeChatTheme.metadata)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(WeChatTheme.chatCanvas)
     }
 
     private func sendDraft() {
@@ -932,27 +949,37 @@ struct ChatDetailView: View {
         return handled
     }
 
-    @ViewBuilder
     private func messageCanvasView(chatName: String) -> some View {
-        ScrollViewReader { proxy in
+        let pendingRows = client.pendingMessages.filter { $0.chatName == chatName }
+        let lastRowID = pendingRows.last?.id ?? client.messages.last?.id
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 14) {
+                LazyVStack(spacing: 18) {
+                    if client.messages.isEmpty && pendingRows.isEmpty && !client.isLoadingMessages {
+                        Text("No messages loaded")
+                            .wechatFont(15, weight: .medium)
+                            .foregroundStyle(WeChatTheme.metadata)
+                    }
                     Button {
-                        Task { await client.loadMessages(chatName: chatName, appendOlder: true) }
+                        Task { await client.loadMessages(chatName: chatName, appendOlder: !client.messages.isEmpty) }
                     } label: {
-                        Text("View More Messages")
-                            .font(.system(size: 11.5))
+                        Text(client.messages.isEmpty ? "Reload messages" : "View earlier messages")
+                            .wechatFont(13)
+                            .frame(minHeight: 26)
                             .foregroundStyle(WeChatTheme.linkBlue)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
+                    .disabled(client.isLoadingMessages)
                     .padding(.top, 4)
 
-                    ForEach(client.messages) { msg in
-                        messageRowView(msg: msg, chatName: chatName)
+                    let messages = client.messages
+                    ForEach(Array(messages.enumerated()), id: \.element.id) { index, msg in
+                        let showTime = index == 0 || messages[index - 1].time != msg.time
+                        messageRowView(msg: msg, chatName: chatName, showTime: showTime)
                             .id(msg.id)
                     }
 
-                    ForEach(client.pendingMessages.filter { $0.chatName == chatName }) { pending in
+                    ForEach(pendingRows) { pending in
                         PendingMessageRow(
                             pending: pending,
                             onRetry: { Task { await client.retryPendingMessage(pending) } },
@@ -961,26 +988,28 @@ struct ChatDetailView: View {
                         .id(pending.id)
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
             .background(WeChatTheme.chatCanvas)
-            .onChange(of: client.messages.last?.id) { _, lastId in
-                if let lastId {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(lastId, anchor: .bottom)
-                    }
+            .accessibilityLabel("Messages in \(chatName)")
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: lastRowID, initial: true) { previous, lastId in
+                guard let lastId else { return }
+                withAnimation(reduceMotion || previous == nil ? nil : .easeOut(duration: 0.15)) {
+                    proxy.scrollTo(lastId, anchor: .bottom)
                 }
             }
         }
     }
 
-    private func messageRowView(msg: ChatMessage, chatName: String) -> some View {
+    private func messageRowView(msg: ChatMessage, chatName: String, showTime: Bool) -> some View {
         MessageBubbleRow(
             msg: msg,
             chatName: chatName,
             client: client,
             audioPlayer: audioPlayer,
+            showTime: showTime,
             isSelectMode: client.isMultiSelectMode,
             isSelected: client.selectedMessageIds.contains(msg.id),
             onToggleSelect: {
@@ -1007,7 +1036,7 @@ struct ChatDetailView: View {
             onDownloadMedia: { Task { await downloadMediaForMessage(msg) } },
             onOpenImage: { img in lightboxImage = img },
             onRecall: { Task { await client.recallMessage(msg) } },
-            onDelete: { Task { await client.deleteMessage(msg) } }
+            onDelete: { deletingMessage = msg }
         )
     }
 
@@ -1031,6 +1060,7 @@ struct MessageBubbleRow: View {
     let chatName: String
     @ObservedObject var client: WeChatRelayClient
     @ObservedObject var audioPlayer: AudioPlaybackController
+    var showTime: Bool = true
     var isSelectMode: Bool = false
     var isSelected: Bool = false
     var onToggleSelect: () -> Void = {}
@@ -1046,10 +1076,14 @@ struct MessageBubbleRow: View {
     @State private var isOpeningLink = false
     @State private var expandForwarded = false
 
+    private var sender: String {
+        msg.sender == "SELF" ? "You" : (msg.sender_name ?? chatName)
+    }
+
     var body: some View {
         if msg.sender == "SYSTEM" {
             Text(msg.text)
-                .font(.system(size: 11))
+                .wechatFont(12)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3)
@@ -1059,10 +1093,10 @@ struct MessageBubbleRow: View {
         } else {
             let isSelf = msg.sender == "SELF"
             VStack(spacing: 6) {
-                if let t = msg.time, !t.isEmpty {
+                if showTime, let t = msg.time, !t.isEmpty {
                     Text(t)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary.opacity(0.75))
+                        .wechatFont(13)
+                        .foregroundStyle(WeChatTheme.metadata)
                         .padding(.vertical, 2)
                 }
 
@@ -1072,26 +1106,33 @@ struct MessageBubbleRow: View {
                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: 16))
                                 .foregroundStyle(isSelected ? WeChatTheme.green : .secondary)
-                                .padding(.top, 8)
+                                .frame(width: 26, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Select message from \(sender): \(msg.text)")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
 
                     if isSelf {
-                        Spacer(minLength: 44)
+                        Spacer(minLength: 16)
                     } else {
-                        WeChatAvatar(name: msg.sender_name ?? chatName, size: 34, cornerRadius: 4)
+                        WeChatAvatar(name: msg.sender_name ?? chatName, size: 42, cornerRadius: 6)
+                            .accessibilityHidden(true)
                     }
 
                     VStack(alignment: isSelf ? .trailing : .leading, spacing: 4) {
                         if !isSelf, let senderName = msg.sender_name, !senderName.isEmpty, senderName != chatName {
                             Text(senderName)
-                                .font(.system(size: 11))
+                                .wechatFont(12)
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 8)
                         }
 
                         bubbleContent(isSelf: isSelf)
+                            .accessibilityAction(named: "Quote", onQuote)
+                            .accessibilityAction(named: "Forward", onForward)
+                            .accessibilityAction(named: "Select", onEnterSelectMode)
                             .contextMenu {
                                 Button("Copy") {
                                     NSPasteboard.general.clearContents()
@@ -1133,7 +1174,7 @@ struct MessageBubbleRow: View {
                                                 .font(.system(size: 11, weight: .semibold))
                                                 .foregroundStyle(.secondary)
                                             Text(sub.text)
-                                                .font(.system(size: 11.5))
+                                                .wechatFont(13)
                                                 .foregroundStyle(.primary)
                                                 .textSelection(.enabled)
                                         }
@@ -1142,7 +1183,7 @@ struct MessageBubbleRow: View {
                                 .padding(.top, 4)
                             } label: {
                                 Label("Chat History (\(fwd.count) messages)", systemImage: "doc.on.doc")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .wechatFont(13, weight: .medium)
                                     .foregroundStyle(WeChatTheme.linkBlue)
                             }
                             .padding(.horizontal, 10)
@@ -1160,7 +1201,7 @@ struct MessageBubbleRow: View {
                         // Official quoted reply chip below bubble
                         if let qt = msg.quoted_text, !qt.isEmpty {
                             Text(qt)
-                                .font(.system(size: 11))
+                                .wechatFont(12)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                                 .padding(.horizontal, 9)
@@ -1172,9 +1213,10 @@ struct MessageBubbleRow: View {
                     }
 
                     if isSelf {
-                        WeChatAvatar(name: "Me", size: 34, cornerRadius: 4, customColor: WeChatTheme.green)
+                        WeChatAvatar(name: "Me", size: 42, cornerRadius: 6, customColor: WeChatTheme.chatSelection)
+                            .accessibilityHidden(true)
                     } else {
-                        Spacer(minLength: 44)
+                        Spacer(minLength: 16)
                     }
                 }
             }
@@ -1193,7 +1235,8 @@ struct MessageBubbleRow: View {
             linkCardBubble(isSelf: isSelf)
         } else {
             Text(msg.text)
-                .wechatFont(13.5)
+                .wechatFont(17)
+                .accessibilityLabel("\(sender): \(msg.text)")
                 .foregroundStyle(isSelf ? Color.black.opacity(0.92) : Color.primary)
                 .textSelection(.enabled)
                 .padding(.leading, isSelf ? 12 : 18)
@@ -1220,12 +1263,12 @@ struct MessageBubbleRow: View {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(msg.text)
-                            .font(.system(size: 13, weight: .medium))
+                            .wechatFont(15, weight: .medium)
                             .foregroundStyle(.primary)
                             .lineLimit(3)
                             .multilineTextAlignment(.leading)
-                        Text(isOpeningLink ? "Opening link..." : "Click to open link")
-                            .font(.system(size: 11))
+                        Text(isOpeningLink ? "Opening link..." : "Open link")
+                            .wechatFont(12)
                             .foregroundStyle(WeChatTheme.linkBlue)
                     }
                     Spacer(minLength: 4)
@@ -1248,7 +1291,7 @@ struct MessageBubbleRow: View {
                 }
             }
             .padding(12)
-            .frame(minWidth: 180, idealWidth: 248, maxWidth: 264, alignment: .leading)
+            .frame(idealWidth: 248, maxWidth: 264, alignment: .leading)
             .background(WeChatTheme.surface)
             .cornerRadius(6)
             .overlay(
@@ -1270,7 +1313,7 @@ struct MessageBubbleRow: View {
             HStack(spacing: 8) {
                 if isSelf {
                     Text("\(dur)\"")
-                        .font(.system(size: 12.5))
+                        .wechatFont(14)
                         .foregroundStyle(.black.opacity(0.85))
                     Spacer(minLength: 8)
                     if isLoading {
@@ -1290,11 +1333,11 @@ struct MessageBubbleRow: View {
                     }
                     Spacer(minLength: 8)
                     Text("\(dur)\"")
-                        .font(.system(size: 12.5))
+                        .wechatFont(14)
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: bubbleWidth)
+            .frame(maxWidth: bubbleWidth)
             .padding(.leading, isSelf ? 12 : 18)
             .padding(.trailing, isSelf ? 18 : 12)
             .padding(.vertical, 9)
@@ -1302,8 +1345,7 @@ struct MessageBubbleRow: View {
                 WeChatBubbleShape(isSelf: isSelf)
                     .fill(isSelf ? WeChatTheme.selfBubble : WeChatTheme.otherBubble)
             )
-            .contentShape(Rectangle())
-            .onTapGesture {
+            .actionButton("\(isPlaying ? "Stop" : "Play") voice message from \(sender), \(dur) seconds") {
                 Task {
                     if let url = await client.fetchAndCacheMedia(for: msg, chatName: chatName) {
                         audioPlayer.play(url: url, messageId: msg.id)
@@ -1312,14 +1354,15 @@ struct MessageBubbleRow: View {
             }
 
             HStack(spacing: 6) {
-                Button("转文字") { onTranscribe() }
-                    .font(.system(size: 10.5))
+                Button("Transcribe") { onTranscribe() }
+                    .wechatFont(12)
+                    .accessibilityLabel("Transcribe voice message")
                     .buttonStyle(.borderless)
                     .foregroundStyle(WeChatTheme.linkBlue)
                 if isPlaying {
                     Text("Playing…")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(WeChatTheme.green)
+                        .foregroundStyle(WeChatTheme.actionText)
                 }
             }
             .padding(isSelf ? .trailing : .leading, 8)
@@ -1327,7 +1370,7 @@ struct MessageBubbleRow: View {
             // If voice was transcribed and has text beyond duration
             if msg.voice_transcribed == true && msg.text.count > 4 {
                 Text(msg.text)
-                    .font(.system(size: 12.5))
+                    .wechatFont(14)
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -1354,7 +1397,7 @@ struct MessageBubbleRow: View {
                         RoundedRectangle(cornerRadius: 5)
                             .stroke(WeChatTheme.divider, lineWidth: isSticker ? 0 : 1)
                     )
-                    .onTapGesture { onOpenImage(img) }
+                    .actionButton("Open \(isSticker ? "sticker" : "image") from \(sender)") { onOpenImage(img) }
             } else {
                 HStack(spacing: 10) {
                     if isLoading {
@@ -1362,13 +1405,13 @@ struct MessageBubbleRow: View {
                     } else {
                         Image(systemName: isSticker ? "face.smiling" : "photo.fill")
                             .font(.system(size: 20))
-                            .foregroundStyle(WeChatTheme.green)
+                            .foregroundStyle(WeChatTheme.actionText)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(isSticker ? "Sticker" : "Image")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text(isLoading ? "Loading from WeChat…" : "Click to load inline")
-                            .font(.system(size: 11))
+                            .wechatFont(14, weight: .medium)
+                        Text(isLoading ? "Loading from WeChat…" : "Load preview")
+                            .wechatFont(12)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -1380,7 +1423,7 @@ struct MessageBubbleRow: View {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(WeChatTheme.divider, lineWidth: 1)
                 )
-                .onTapGesture {
+                .actionButton("Load \(isSticker ? "sticker" : "image") from \(sender)") {
                     Task { _ = await client.fetchAndCacheMedia(for: msg, chatName: chatName) }
                 }
                 .task(id: msg.id) {
@@ -1398,11 +1441,11 @@ struct MessageBubbleRow: View {
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(msg.text)
-                    .font(.system(size: 13))
+                    .wechatFont(15)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
-                Text(isVideo ? "WeChat Video · Click to open" : "WeChat File · Click to download")
-                    .font(.system(size: 10.5))
+                Text(isVideo ? "Save video" : "Save file")
+                    .wechatFont(12)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
@@ -1415,7 +1458,7 @@ struct MessageBubbleRow: View {
                     .foregroundStyle(isVideo ? .white : WeChatTheme.green)
             }
         }
-        .frame(minWidth: 180, idealWidth: 230, maxWidth: 248)
+        .frame(idealWidth: 230, maxWidth: 248)
         .padding(11)
         .background(WeChatTheme.surface)
         .cornerRadius(5)
@@ -1423,7 +1466,8 @@ struct MessageBubbleRow: View {
             RoundedRectangle(cornerRadius: 5)
                 .stroke(WeChatTheme.divider, lineWidth: 1)
         )
-        .onTapGesture { onDownloadMedia() }
+        .actionButton("Save \(isVideo ? "video" : "file") from \(sender): \(msg.text)", action: onDownloadMedia)
+        .help(msg.text)
         .padding(isSelf ? .trailing : .leading, 6)
     }
 }
@@ -1437,6 +1481,8 @@ struct InChatHistoryPopover: View {
     @State private var category = "all"
     @State private var results: [SearchHit] = []
     @State private var isSearching = false
+    @State private var historyStatus = "Enter a keyword or choose a category."
+    @State private var requestID = UUID()
 
     private let categories = [
         ("all", "All"),
@@ -1449,7 +1495,9 @@ struct InChatHistoryPopover: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search chat history in \(chatName)…", text: $query)
+                TextField("Search this chat", text: $query)
+                    .wechatFont(14)
+                    .accessibilityLabel("Search chat history in \(chatName)")
                     .textFieldStyle(.plain)
                     .onSubmit { runSearch() }
                 if isSearching {
@@ -1466,7 +1514,8 @@ struct InChatHistoryPopover: View {
                         runSearch()
                     }
                     .font(.system(size: 11.5, weight: category == key ? .semibold : .regular))
-                    .foregroundStyle(category == key ? WeChatTheme.green : .secondary)
+                    .foregroundStyle(category == key ? WeChatTheme.actionText : WeChatTheme.metadata)
+                    .accessibilityAddTraits(category == key ? .isSelected : [])
                     .buttonStyle(.borderless)
                 }
                 Spacer()
@@ -1479,8 +1528,8 @@ struct InChatHistoryPopover: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if results.isEmpty {
-                        Text("Enter a keyword or choose a category to search chat history.")
-                            .font(.caption)
+                        Text(isSearching ? "Searching…" : historyStatus)
+                            .wechatFont(13)
                             .foregroundStyle(.secondary)
                             .padding(16)
                     } else {
@@ -1512,18 +1561,26 @@ struct InChatHistoryPopover: View {
 
     private func runSearch() {
         isSearching = true
+        results = []
+        let id = UUID()
+        requestID = id
+        let query = query
+        let category = category
         Task {
-            defer { isSearching = false }
             let res = await client.invoke(tool: "search_chat_history", args: [
                 "chat_name": chatName,
                 "category": category,
                 "query": query,
                 "limit": 30
             ])
+            guard requestID == id else { return }
+            isSearching = false
+            historyStatus = "Couldn’t load chat history. Try again."
             if let raw = res["hits"],
                let d = try? JSONSerialization.data(withJSONObject: raw),
                let parsed = try? JSONDecoder().decode([SearchHit].self, from: d) {
                 results = parsed
+                historyStatus = "No matching messages."
             }
         }
     }
@@ -1540,6 +1597,7 @@ struct ChatInfoDrawerView: View {
     @State private var newMyAliasInGroup = ""
     @State private var newNotice = ""
     @State private var memberInput = ""
+    @State private var leavingGroup = false
 
     private var currentChat: ChatSession? {
         client.chats.first { $0.name == client.activeChat }
@@ -1561,19 +1619,17 @@ struct ChatInfoDrawerView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Close chat info")
+                    .keyboardShortcut(.cancelAction)
                 }
 
-                // Member Avatar Grid (just like official WeChat's right drawer)
                 if let name = client.activeChat {
                     HStack(spacing: 12) {
-                        VStack(spacing: 4) {
-                            WeChatAvatar(name: name, size: 42, cornerRadius: 4)
-                            Text(name)
-                                .font(.system(size: 10.5))
-                                .lineLimit(1)
-                                .frame(width: 48)
-                        }
-                        Spacer()
+                        WeChatAvatar(name: name, size: 42, cornerRadius: 6)
+                            .accessibilityHidden(true)
+                        Text(name)
+                            .wechatFont(14, weight: .semibold)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -1632,7 +1688,7 @@ struct ChatInfoDrawerView: View {
                             .foregroundStyle(.secondary)
                         ForEach(client.chatInfoLines.prefix(8), id: \.self) { line in
                             Text(line)
-                                .font(.system(size: 11.5))
+                                .wechatFont(12)
                                 .foregroundStyle(.primary)
                         }
                     }
@@ -1707,6 +1763,9 @@ struct ChatInfoDrawerView: View {
                                 memberInput = ""
                             }
                         }
+                        .accessibilityLabel("Invite member")
+                        .help("Invite member")
+                        .disabled(memberInput.trimmingCharacters(in: .whitespaces).isEmpty)
                         .controlSize(.small)
                         .fixedSize()
                         Button("-") {
@@ -1721,6 +1780,9 @@ struct ChatInfoDrawerView: View {
                                 memberInput = ""
                             }
                         }
+                        .accessibilityLabel("Remove member")
+                        .help("Remove member")
+                        .disabled(memberInput.trimmingCharacters(in: .whitespaces).isEmpty)
                         .controlSize(.small)
                         .fixedSize()
                     }
@@ -1746,7 +1808,7 @@ struct ChatInfoDrawerView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField("Group remark (private)...", text: $newGroupRemark)
+                        TextField("Private remark", text: $newGroupRemark)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                         Button("Save") {
@@ -1765,7 +1827,7 @@ struct ChatInfoDrawerView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField("My alias in group...", text: $newMyAliasInGroup)
+                        TextField("Group alias", text: $newMyAliasInGroup)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                         Button("Save") {
@@ -1800,15 +1862,20 @@ struct ChatInfoDrawerView: View {
                     .controlSize(.small)
 
                     Button(role: .destructive) {
-                        guard let chat = client.activeChat else { return }
-                        Task { _ = await client.invoke(tool: "manage_group_chat", args: ["chat_name": chat, "action": "leave_group", "confirm": true]) }
+                        leavingGroup = true
                     } label: {
-                        Text("Delete & Leave")
+                        Text("Leave Group…")
                             .font(.system(size: 12))
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .confirmationDialog("Leave this group?", isPresented: $leavingGroup) {
+                        Button("Leave \(client.activeChat ?? "Group")", role: .destructive) {
+                            guard let chat = client.activeChat else { return }
+                            Task { _ = await client.invoke(tool: "manage_group_chat", args: ["chat_name": chat, "action": "leave_group", "confirm": true]) }
+                        }
+                    }
                 }
             }
             .padding(16)
@@ -1846,10 +1913,15 @@ struct StickerPickerPopover: View {
                                     .frame(width: 38, height: 38)
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("Send \(preset.label)")
                             .help("\(preset.label) \(preset.code)")
                         }
                     }
                 } else {
+                    Text("Numbers match the order in WeChat. Selecting one sends it immediately.")
+                        .font(.callout)
+                        .foregroundStyle(WeChatTheme.metadata)
+                        .fixedSize(horizontal: false, vertical: true)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5), spacing: 8) {
                         ForEach(1...15, id: \.self) { idx in
                             Button {
@@ -1859,7 +1931,7 @@ struct StickerPickerPopover: View {
                                 VStack(spacing: 2) {
                                     Image(systemName: "sparkles.rectangle.stack")
                                         .font(.system(size: 17))
-                                        .foregroundStyle(WeChatTheme.green)
+                                        .foregroundStyle(WeChatTheme.actionText)
                                     Text("#\(idx)").font(.caption2)
                                 }
                                 .frame(width: 48, height: 48)
@@ -1867,6 +1939,7 @@ struct StickerPickerPopover: View {
                                 .cornerRadius(6)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Send favorite sticker \(idx)")
                         }
                     }
                 }
@@ -1883,90 +1956,14 @@ struct StickerPickerPopover: View {
                     isPresented = false
                 }
             } label: {
-                Label("Send Custom Sticker (GIF / PNG / WebP)", systemImage: "photo.badge.plus")
+                Label("Send Custom Sticker…", systemImage: "photo.badge.plus")
                     .font(.system(size: 12))
             }
             .buttonStyle(.borderless)
-            .foregroundStyle(WeChatTheme.green)
+            .foregroundStyle(WeChatTheme.actionText)
         }
         .padding(14)
         .frame(width: 320)
-    }
-}
-
-// MARK: - Quick Sheets Triggered by "+" Button
-
-struct QuickCreateGroupSheet: View {
-    @ObservedObject var client: WeChatRelayClient
-    @Binding var isPresented: Bool
-    @State private var groupName = ""
-    @State private var membersText = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Start Group Chat").font(.headline)
-            TextField("Group Name (optional)", text: $groupName)
-                .textFieldStyle(.roundedBorder)
-            TextField("Member names (comma-separated, 2+)", text: $membersText)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Button("Cancel") { isPresented = false }
-                Spacer()
-                Button("Create") {
-                    let members = membersText
-                        .split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .filter { !$0.isEmpty }
-                    guard members.count >= 2 else { return }
-                    Task {
-                        var args: [String: Any] = ["members": members, "confirm": true]
-                        if !groupName.isEmpty { args["group_name"] = groupName }
-                        _ = await client.invoke(tool: "create_group_chat", args: args)
-                        isPresented = false
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(WeChatTheme.green)
-            }
-        }
-        .padding(20)
-        .frame(width: 360)
-    }
-}
-
-struct QuickAddContactSheet: View {
-    @ObservedObject var client: WeChatRelayClient
-    @Binding var isPresented: Bool
-    @State private var wechatId = ""
-    @State private var greeting = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Add Contacts").font(.headline)
-            TextField("WeChat ID or Phone Number", text: $wechatId)
-                .textFieldStyle(.roundedBorder)
-            TextField("Greeting message (optional)", text: $greeting)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Button("Cancel") { isPresented = false }
-                Spacer()
-                Button("Send Request") {
-                    guard !wechatId.isEmpty else { return }
-                    Task {
-                        _ = await client.invoke(tool: "add_contact_by_wechat_id", args: [
-                            "wechat_id": wechatId,
-                            "greeting": greeting,
-                            "confirm": true
-                        ])
-                        isPresented = false
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(WeChatTheme.green)
-            }
-        }
-        .padding(20)
-        .frame(width: 360)
     }
 }
 
@@ -1979,7 +1976,7 @@ private struct PendingMessageRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
-            Spacer(minLength: 60)
+            Spacer(minLength: 12)
             switch pending.status {
             case .sending:
                 ProgressView()
@@ -1988,30 +1985,37 @@ private struct PendingMessageRow: View {
             case .failed(let err):
                 HStack(spacing: 4) {
                     Button(action: onRetry) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(WeChatTheme.badgeRed)
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(WeChatTheme.actionText)
+                            .frame(minWidth: 52, minHeight: 28)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Retry sending. \(err)")
                     .help("Send failed: \(err) — Click to retry")
 
                     Button(action: onDismiss) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(WeChatTheme.metadata)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss failed message")
                     .help("Dismiss failed message")
                 }
             }
             Text(pending.text)
-                .font(.system(size: 13.5))
+                .wechatFont(17)
                 .foregroundStyle(Color.black.opacity(0.88))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(WeChatTheme.selfBubble.opacity(isSending ? 0.72 : 0.9))
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            WeChatAvatar(name: "Me", size: 34, cornerRadius: 4, customColor: WeChatTheme.green)
+            WeChatAvatar(name: "Me", size: 42, cornerRadius: 6, customColor: WeChatTheme.chatSelection)
+                .accessibilityHidden(true)
         }
     }
 }
