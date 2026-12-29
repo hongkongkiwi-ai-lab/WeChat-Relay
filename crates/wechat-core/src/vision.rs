@@ -431,8 +431,8 @@ impl MainWindowLayout {
 
 /// Detect the vertical divider between the sidebar and chat pane by scanning for a full-height border line.
 fn detect_sidebar_divider(snap: &WindowSnapshot, rail_w: f64, w: f64) -> Option<f64> {
-    let min_x = (rail_w + 210.0) as i32;
-    let max_x = ((w * 0.44).min(rail_w + 380.0)) as i32;
+    let min_x = (rail_w + 150.0).min(w * 0.30).max(rail_w + 80.0) as i32;
+    let max_x = ((w * 0.50).min(rail_w + 420.0)) as i32;
     if max_x <= min_x {
         return None;
     }
@@ -806,8 +806,11 @@ pub fn parse_chat_messages(
             .map(|py| b.rect.y - py)
             .unwrap_or(f64::INFINITY);
 
-        // Merge consecutive lines belonging to the same bubble only when vertically contiguous
-        let merge = vertical_gap < 18.0
+        // Merge consecutive lines belonging to the same bubble only when vertically contiguous.
+        // Scale threshold by OCR line height so zoomed macOS WeChat windows still merge multi-line bubbles.
+        let line_h = b.rect.height.max(12.0);
+        let max_merge_gap = (line_h * 1.35).clamp(16.0, 36.0);
+        let merge = vertical_gap < max_merge_gap
             && if let Some(prev) = messages.last() {
                 prev.sender == sender
                     && prev.sender != MessageSender::System

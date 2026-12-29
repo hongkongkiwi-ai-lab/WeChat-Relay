@@ -121,7 +121,7 @@ struct ContactsTabView: View {
                                 HStack(spacing: 10) {
                                     WeChatAvatar(name: contact.name, size: 34, cornerRadius: 4)
                                     Text(contact.name)
-                                        .font(.system(size: 13))
+                                        .wechatFont(13)
                                         .lineLimit(1)
                                     Spacer()
                                 }
@@ -142,7 +142,7 @@ struct ContactsTabView: View {
                 }
                 .background(WeChatTheme.sidebarBackground)
             }
-            .frame(minWidth: 240, idealWidth: 268, maxWidth: 320)
+            .frame(minWidth: 180, idealWidth: 268, maxWidth: 380)
 
             // Right Pane: Official Contact Profile Card or Action Form
             ZStack {
@@ -162,12 +162,12 @@ struct ContactsTabView: View {
                             .font(.system(size: 48))
                             .foregroundStyle(.secondary.opacity(0.18))
                         Text("Select a contact to view profile")
-                            .font(.system(size: 12.5))
+                            .wechatFont(12.5)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
-            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear {
             Task {
@@ -821,7 +821,7 @@ struct FavoritesTabView: View {
                 .scrollContentBackground(.hidden)
                 .background(WeChatTheme.sidebarBackground)
             }
-            .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
+            .frame(minWidth: 160, idealWidth: 220, maxWidth: 300)
 
             // Right Favorites Cards
             VStack(spacing: 0) {
@@ -885,7 +885,7 @@ struct FavoritesTabView: View {
                     .background(WeChatTheme.chatCanvas)
                 }
             }
-            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { Task { await client.loadFavorites() } }
     }
@@ -1011,14 +1011,16 @@ struct GlobalSearchTabView: View {
 
 struct SettingsTabView: View {
     @ObservedObject var client: WeChatRelayClient
+    @ObservedObject private var displaySettings = WeChatDisplaySettings.shared
     @State private var probeResult: String? = nil
     @State private var isProbing = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Settings")
-                    .font(.system(size: 15.5, weight: .medium))
+            HStack(spacing: 10) {
+                WeChatRelayLogoView(size: 26)
+                Text("WeChat Relay Settings")
+                    .wechatFont(15.5, weight: .medium)
                 Spacer()
             }
             .padding(.horizontal, 20)
@@ -1028,6 +1030,75 @@ struct SettingsTabView: View {
             Rectangle().fill(WeChatTheme.divider).frame(height: 1)
 
             Form {
+                Section("Display & Accessibility") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Text Size")
+                                .wechatFont(13)
+                            Spacer()
+                            Text(displaySettings.percentageLabel)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Current text size \(displaySettings.percentageLabel)")
+                            Button {
+                                displaySettings.zoomOut()
+                            } label: {
+                                Image(systemName: "minus")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(displaySettings.fontScale <= WeChatDisplaySettings.minScale)
+                            .help("Zoom Out (⌘-)")
+                            .accessibilityLabel("Zoom Out")
+
+                            Button("100%") {
+                                displaySettings.resetZoom()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(displaySettings.fontScale == 1.0)
+                            .help("Actual Size (⌘0)")
+                            .accessibilityLabel("Reset Text Size to 100 percent")
+
+                            Button {
+                                displaySettings.zoomIn()
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(displaySettings.fontScale >= WeChatDisplaySettings.maxScale)
+                            .help("Zoom In (⌘+)")
+                            .accessibilityLabel("Zoom In")
+                        }
+
+                        Slider(
+                            value: $displaySettings.fontScale,
+                            in: WeChatDisplaySettings.minScale...WeChatDisplaySettings.maxScale,
+                            step: WeChatDisplaySettings.step
+                        )
+                        .accessibilityLabel("Text Size Scale")
+                        .accessibilityValue(displaySettings.percentageLabel)
+
+                        HStack(spacing: 8) {
+                            Text("Shortcuts: ⌘+ Zoom In · ⌘- Zoom Out · ⌘0 Actual Size")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("Preview message")
+                                .wechatFont(13.5)
+                                .foregroundStyle(Color.black.opacity(0.92))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    WeChatBubbleShape(isSelf: true)
+                                        .fill(WeChatTheme.selfBubble)
+                                )
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
                 Section("WeChat Relay Connection (LAN · Tailscale · Cloudflare Tunnel)") {
                     TextField("Relay Server URL", text: $client.relayURL, prompt: Text("https://127.0.0.1:8765 or https://wechat.example.com"))
                     SecureField("Bearer Token (recommended for LAN/Tunnel)", text: $client.token)

@@ -219,13 +219,13 @@ struct ChatRowView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(chat.name)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .wechatFont(13.5, weight: .regular)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     if let t = chat.time, !t.isEmpty {
                         Text(t)
-                            .font(.system(size: 10.5))
+                            .wechatFont(10.5)
                             .foregroundStyle(.secondary.opacity(0.8))
                     }
                 }
@@ -233,20 +233,20 @@ struct ChatRowView: View {
                 HStack(spacing: 3) {
                     if chat.mentioned_me {
                         Text("[You were mentioned]")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .wechatFont(11.5, weight: .medium)
                             .foregroundStyle(WeChatTheme.badgeRed)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     if chat.has_draft {
                         Text("[Draft]")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .wechatFont(11.5, weight: .medium)
                             .foregroundStyle(WeChatTheme.badgeRed)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(chat.preview ?? "")
-                        .font(.system(size: 11.5))
+                        .wechatFont(11.5)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 2)
@@ -261,6 +261,15 @@ struct ChatRowView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(rowBackground)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(chat.name)
+        .accessibilityValue([
+            chat.unread ? "\(chat.unread_count ?? 1) unread" : nil,
+            chat.pinned ? "Pinned" : nil,
+            chat.muted ? "Muted" : nil,
+            chat.preview
+        ].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -608,11 +617,12 @@ struct ChatDetailView: View {
                     // Official Borderless Text Composer + Bottom-Right Send Button
                     VStack(spacing: 0) {
                         TextEditor(text: $draftText)
-                            .font(.system(size: 13.5))
-                            .frame(minHeight: 72, maxHeight: 120)
+                            .wechatFont(13.5)
+                            .frame(minHeight: 72, maxHeight: 140)
                             .scrollContentBackground(.hidden)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 4)
+                            .accessibilityLabel("Message input for \(chatName)")
                             .onKeyPress(.return, phases: .down) { keyPress in
                                 if keyPress.modifiers.contains(.shift) {
                                     return .ignored
@@ -651,14 +661,16 @@ struct ChatDetailView: View {
                     }
                     .background(WeChatTheme.headerBackground)
                 } else {
-                    // Official macOS WeChat Empty State (subtle monochrome WeChat bubble watermark)
+                    // Distinct WeChat Relay Empty State (branded teal-emerald relay emblem)
                     VStack(spacing: 14) {
-                        Image(systemName: "message.fill")
-                            .font(.system(size: 56))
-                            .foregroundStyle(.secondary.opacity(0.16))
+                        WeChatRelayLogoView(size: 64)
+                            .opacity(0.88)
+                        Text("WeChat Relay")
+                            .wechatFont(15, weight: .semibold)
+                            .foregroundStyle(.primary.opacity(0.75))
                         Text(client.statusMessage)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary.opacity(0.6))
+                            .wechatFont(12)
+                            .foregroundStyle(.secondary.opacity(0.75))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(WeChatTheme.chatCanvas)
@@ -1172,7 +1184,7 @@ struct MessageBubbleRow: View {
             linkCardBubble(isSelf: isSelf)
         } else {
             Text(msg.text)
-                .font(.system(size: 13.5))
+                .wechatFont(13.5)
                 .foregroundStyle(isSelf ? Color.black.opacity(0.92) : Color.primary)
                 .textSelection(.enabled)
                 .padding(.leading, isSelf ? 12 : 18)

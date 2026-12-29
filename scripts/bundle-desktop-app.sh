@@ -38,8 +38,8 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/WeChatDesktop"
 chmod +x "$MACOS_DIR/WeChatDesktop"
 
-# Generate an official WeChat-green macOS AppIcon.icns using CoreGraphics via Swift
-echo "==> Generating AppIcon.icns..."
+# Generate a distinct WeChat Relay AppIcon.icns using CoreGraphics via Swift
+echo "==> Generating distinct WeChat Relay AppIcon.icns..."
 ICONSET="$DIST_DIR/AppIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
@@ -82,35 +82,71 @@ func drawIcon(size: Int) -> Data {
     NSGraphicsContext.current = gctx
     let ctx = gctx.cgContext
 
-    // macOS squircle rounded rect with official WeChat green gradient (#07C160 -> #059E4D)
+    // Distinct macOS squircle with Deep Teal-Emerald -> Dark Slate gradient
+    // (clearly WeChat-family, yet unmistakable from official bright lime WeChat)
     let pad = s * 0.08
     let rect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
     let path = NSBezierPath(roundedRect: rect, xRadius: s * 0.22, yRadius: s * 0.22)
     path.addClip()
 
     let colors = [
-        NSColor(red: 0.04, green: 0.80, blue: 0.42, alpha: 1.0).cgColor,
-        NSColor(red: 0.02, green: 0.62, blue: 0.31, alpha: 1.0).cgColor,
+        NSColor(red: 0.05, green: 0.68, blue: 0.56, alpha: 1.0).cgColor,
+        NSColor(red: 0.06, green: 0.36, blue: 0.44, alpha: 1.0).cgColor,
+        NSColor(red: 0.06, green: 0.18, blue: 0.29, alpha: 1.0).cgColor,
     ] as CFArray
-    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
-    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: s), end: CGPoint(x: 0, y: 0), options: [])
+    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 0.55, 1.0])!
+    ctx.drawLinearGradient(
+        grad,
+        start: CGPoint(x: rect.maxX, y: rect.maxY),
+        end: CGPoint(x: rect.minX, y: rect.minY),
+        options: []
+    )
 
-    // Two overlapping white chat bubbles (classic WeChat motif)
-    NSColor.white.withAlphaComponent(0.96).setFill()
-    let b1 = NSBezierPath(ovalIn: CGRect(x: s * 0.21, y: s * 0.36, width: s * 0.44, height: s * 0.36))
+    // Subtle glossy rim highlight
+    NSColor.white.withAlphaComponent(0.20).setStroke()
+    path.lineWidth = max(1.0, s * 0.015)
+    path.stroke()
+
+    // Back chat bubble (mint-cyan tint, upper-left)
+    NSColor(red: 0.62, green: 0.96, blue: 0.88, alpha: 0.92).setFill()
+    let b1 = NSBezierPath(ovalIn: CGRect(x: s * 0.17, y: s * 0.40, width: s * 0.46, height: s * 0.36))
     b1.fill()
 
-    NSColor(red: 0.90, green: 0.99, blue: 0.93, alpha: 0.95).setFill()
-    let b2 = NSBezierPath(ovalIn: CGRect(x: s * 0.41, y: s * 0.24, width: s * 0.38, height: s * 0.31))
+    // Front chat bubble (crisp white, lower-right)
+    NSColor.white.withAlphaComponent(0.98).setFill()
+    let b2 = NSBezierPath(ovalIn: CGRect(x: s * 0.38, y: s * 0.22, width: s * 0.42, height: s * 0.33))
     b2.fill()
 
-    // Bubble eyes
-    NSColor(red: 0.03, green: 0.65, blue: 0.33, alpha: 1.0).setFill()
-    let eyeR = s * 0.032
-    NSBezierPath(ovalIn: CGRect(x: s * 0.34, y: s * 0.54, width: eyeR, height: eyeR)).fill()
-    NSBezierPath(ovalIn: CGRect(x: s * 0.48, y: s * 0.54, width: eyeR, height: eyeR)).fill()
-    NSBezierPath(ovalIn: CGRect(x: s * 0.53, y: s * 0.39, width: eyeR * 0.85, height: eyeR * 0.85)).fill()
-    NSBezierPath(ovalIn: CGRect(x: s * 0.64, y: s * 0.39, width: eyeR * 0.85, height: eyeR * 0.85)).fill()
+    // Front bubble eyes (deep teal)
+    NSColor(red: 0.06, green: 0.32, blue: 0.40, alpha: 1.0).setFill()
+    let eyeR = s * 0.036
+    NSBezierPath(ovalIn: CGRect(x: s * 0.51 - eyeR, y: s * 0.385 - eyeR, width: eyeR * 2, height: eyeR * 2)).fill()
+    NSBezierPath(ovalIn: CGRect(x: s * 0.67 - eyeR, y: s * 0.385 - eyeR, width: eyeR * 2, height: eyeR * 2)).fill()
+
+    // Distinct Relay Signal Waves radiating from top-right (beacon dot + 2 curved arcs)
+    let waveCenter = CGPoint(x: s * 0.64, y: s * 0.64)
+    let waveColor = NSColor(red: 0.42, green: 0.98, blue: 0.78, alpha: 1.0)
+    waveColor.setFill()
+
+    // Beacon dot
+    let dotR = s * 0.032
+    NSBezierPath(ovalIn: CGRect(x: waveCenter.x - dotR, y: waveCenter.y - dotR, width: dotR * 2, height: dotR * 2)).fill()
+
+    // Inner & outer signal arcs (12° to 78° in AppKit bottom-left coordinates = upper-right quadrant)
+    for (radiusFactor, alpha) in [(0.115, 0.95), (0.195, 0.72)] as [(CGFloat, CGFloat)] {
+        NSColor(red: 0.42, green: 0.98, blue: 0.78, alpha: alpha).setStroke()
+        let arc = NSBezierPath()
+        arc.appendArc(
+            withCenter: waveCenter,
+            radius: s * radiusFactor,
+            startAngle: 12,
+            endAngle: 78,
+            clockwise: false
+        )
+        arc.lineWidth = max(1.5, s * 0.042)
+        arc.lineCapStyle = .round
+        arc.stroke()
+    }
 
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
@@ -134,7 +170,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>WeChat</string>
+    <string>WeChat Relay</string>
     <key>CFBundleExecutable</key>
     <string>WeChatDesktop</string>
     <key>CFBundleIconFile</key>

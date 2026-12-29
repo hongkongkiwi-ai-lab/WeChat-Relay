@@ -13,11 +13,13 @@ enum AppTab: Hashable {
 @main
 struct WeChatDesktopApp: App {
     @StateObject private var client = WeChatRelayClient()
+    @ObservedObject private var displaySettings = WeChatDisplaySettings.shared
 
     var body: some Scene {
-        WindowGroup("WeChat") {
-            RootWorkspaceView(client: client)
-                .frame(minWidth: 960, minHeight: 640)
+        WindowGroup("WeChat Relay") {
+            RootWorkspaceView(client: client, displaySettings: displaySettings)
+                .environment(\.wechatFontScale, displaySettings.fontScale)
+                .frame(minWidth: 640, minHeight: 480)
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
@@ -25,14 +27,39 @@ struct WeChatDesktopApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1120, height: 740)
+        .defaultSize(width: 1080, height: 720)
+        .commands {
+            CommandGroup(after: .toolbar) {
+                Button("Zoom In") {
+                    displaySettings.zoomIn()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+                .disabled(displaySettings.fontScale >= WeChatDisplaySettings.maxScale)
+
+                Button("Zoom Out") {
+                    displaySettings.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(displaySettings.fontScale <= WeChatDisplaySettings.minScale)
+
+                Button("Actual Size") {
+                    displaySettings.resetZoom()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(displaySettings.fontScale == 1.0)
+
+                Divider()
+            }
+        }
 
         MenuBarExtra {
             WeChatMenuBarPopover(client: client)
+                .environment(\.wechatFontScale, displaySettings.fontScale)
         } label: {
             let unread = client.totalUnread
             HStack(spacing: 3) {
-                Image(systemName: client.isConnected ? "message.fill" : "message.badge.waveform")
+                Image(systemName: client.isConnected ? "message.badge.waveform.fill" : "message.badge.waveform")
+                    .accessibilityLabel(client.isConnected ? "WeChat Relay Connected" : "WeChat Relay Disconnected")
                 if unread > 0 {
                     Text(unread > 99 ? "99+" : "\(unread)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -45,16 +72,18 @@ struct WeChatDesktopApp: App {
 
 struct RootWorkspaceView: View {
     @ObservedObject var client: WeChatRelayClient
+    @ObservedObject var displaySettings: WeChatDisplaySettings
     @State private var selectedTab: AppTab = .chats
     @State private var chatSearch = ""
+    @State private var keyMonitor: Any? = nil
 
     var body: some View {
         HStack(spacing: 0) {
             // Official macOS WeChat 4.x Dark Icon Rail (60pt wide, #2E2E2E)
             VStack(spacing: 16) {
-                // User Avatar + Connection Status Dot
+                // Distinct WeChat Relay Brand Mark + Connection Status Dot
                 ZStack(alignment: .bottomTrailing) {
-                    WeChatAvatar(name: "Me", size: 36, cornerRadius: 4, customColor: WeChatTheme.green)
+                    WeChatRelayLogoView(size: 36)
                     Circle()
                         .fill(client.isConnected ? WeChatTheme.green : WeChatTheme.badgeRed)
                         .frame(width: 10, height: 10)
@@ -62,7 +91,10 @@ struct RootWorkspaceView: View {
                         .offset(x: 2, y: 2)
                 }
                 .padding(.top, 34) // Clears macOS traffic-light window controls
-                .help(client.statusMessage)
+                .help("WeChat Relay — \(client.statusMessage)")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("WeChat Relay")
+                .accessibilityValue(client.isConnected ? "Connected to \(client.hostName)" : client.statusMessage)
 
                 RailButton(
                     icon: selectedTab == .chats ? "message.fill" : "message",
@@ -143,6 +175,8 @@ struct RootWorkspaceView: View {
                     .menuIndicator(.hidden)
                     .frame(width: 46)
                     .help("Switch WeChat Instance (\(client.instances.count) running)")
+                    .accessibilityLabel("Switch WeChat Instance")
+                    .accessibilityValue(client.selectedPid.map { "PID \($0)" } ?? "Auto")
                 }
 
                 RailButton(
@@ -164,11 +198,12 @@ struct RootWorkspaceView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.shield.fill")
                             .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
                         Text(issue == "accessibility"
                             ? "macOS Accessibility permission required for sending messages & clicking WeChat UI."
                             : "macOS Screen Recording permission required for reading WeChat chats & avatars.")
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
+                            .wechatFont(12, weight: .medium)
+                            .lineLimit(2)
                         Spacer()
                         Button("Open System Settings") {
                             client.openPrivacySettings(kind: issue)
@@ -185,15 +220,17 @@ struct RootWorkspaceView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     .background(Color.orange.opacity(0.14))
+                    .accessibilityElement(children: .contain)
                     Divider()
                 } else if !client.isConnected {
                     HStack(spacing: 10) {
                         Image(systemName: "wifi.exclamationmark")
                             .foregroundStyle(WeChatTheme.badgeRed)
+                            .accessibilityHidden(true)
                         Text(client.statusMessage)
-                            .font(.system(size: 12))
+                            .wechatFont(12)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                         Spacer()
                         Button("Auto-Discover") {
                             Task { _ = await client.discoverLocalRelay() }
@@ -207,6 +244,7 @@ struct RootWorkspaceView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
                     .background(WeChatTheme.badgeRed.opacity(0.08))
+                    .accessibilityElement(children: .contain)
                     Divider()
                 }
 
@@ -219,10 +257,10 @@ struct RootWorkspaceView: View {
                                 searchText: $chatSearch,
                                 selectedTab: $selectedTab
                             )
-                            .frame(minWidth: 240, idealWidth: 268, maxWidth: 330)
+                            .frame(minWidth: 190, idealWidth: 268, maxWidth: 420)
 
                             ChatDetailView(client: client)
-                                .frame(minWidth: 500)
+                                .frame(minWidth: 340)
                         }
                     case .contacts:
                         ContactsTabView(client: client, selectedTab: $selectedTab)
@@ -240,6 +278,15 @@ struct RootWorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onAppear {
+            installZoomKeyMonitor()
+        }
+        .onDisappear {
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyMonitor = nil
+            }
+        }
         .alert("WeChat Relay Notice", isPresented: Binding(
             get: { client.lastError != nil },
             set: { if !$0 { client.lastError = nil } }
@@ -247,6 +294,28 @@ struct RootWorkspaceView: View {
             Button("OK") { client.lastError = nil }
         } message: {
             Text(client.lastError ?? "")
+        }
+    }
+
+    private func installZoomKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isCmd = flags.contains(.command) && !flags.contains(.control) && !flags.contains(.option)
+            guard isCmd, let chars = event.charactersIgnoringModifiers else { return event }
+            switch chars {
+            case "=", "+":
+                Task { @MainActor in displaySettings.zoomIn() }
+                return nil
+            case "-", "_":
+                Task { @MainActor in displaySettings.zoomOut() }
+                return nil
+            case "0":
+                Task { @MainActor in displaySettings.resetZoom() }
+                return nil
+            default:
+                return event
+            }
         }
     }
 }
@@ -280,6 +349,9 @@ struct RailButton: View {
         }
         .buttonStyle(.plain)
         .help(title)
+        .accessibilityLabel(title)
+        .accessibilityValue(badge > 0 ? "\(badge) unread" : "")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
@@ -302,14 +374,19 @@ struct WeChatMenuBarPopover: View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack(spacing: 8) {
-                Circle()
-                    .fill(client.isConnected ? WeChatTheme.green : WeChatTheme.badgeRed)
-                    .frame(width: 8, height: 8)
+                ZStack(alignment: .bottomTrailing) {
+                    WeChatRelayLogoView(size: 24)
+                    Circle()
+                        .fill(client.isConnected ? WeChatTheme.green : WeChatTheme.badgeRed)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1))
+                        .offset(x: 1, y: 1)
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text("WeChat Relay")
-                        .font(.system(size: 13, weight: .semibold))
+                        .wechatFont(13, weight: .semibold)
                     Text(client.isConnected ? "\(client.hostName) · \(client.latencyMs.map { "\($0)ms" } ?? "Connected")" : client.statusMessage)
-                        .font(.system(size: 10.5))
+                        .wechatFont(10.5)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -394,7 +471,7 @@ struct WeChatMenuBarPopover: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture {
                                     NSApp.activate(ignoringOtherApps: true)
-                                    NSApp.windows.first(where: { $0.title == "WeChat" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                                    NSApp.windows.first(where: { $0.title == "WeChat Relay" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
                                     Task { await client.selectChat(chat.name) }
                                 }
 
@@ -435,18 +512,18 @@ struct WeChatMenuBarPopover: View {
             Divider()
 
             HStack {
-                Button("Open WeChat Desktop") {
+                Button("Open WeChat Relay") {
                     NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first(where: { $0.title == "WeChat" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                    NSApp.windows.first(where: { $0.title == "WeChat Relay" || $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
                 }
                 .buttonStyle(.borderless)
-                .font(.system(size: 12))
+                .wechatFont(12)
                 Spacer()
                 Button("Quit") {
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.borderless)
-                .font(.system(size: 12))
+                .wechatFont(12)
                 .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 12)

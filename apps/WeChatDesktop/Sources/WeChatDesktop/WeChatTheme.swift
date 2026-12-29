@@ -2,6 +2,145 @@ import AppKit
 import AVFoundation
 import SwiftUI
 
+// MARK: - Display & Accessibility Settings (Cmd+ / Cmd- / Cmd0 Font Scaling)
+
+@MainActor
+final class WeChatDisplaySettings: ObservableObject {
+    static let shared = WeChatDisplaySettings()
+    static let minScale: CGFloat = 0.80
+    static let maxScale: CGFloat = 2.00
+    static let step: CGFloat = 0.10
+
+    @Published var fontScale: CGFloat {
+        didSet {
+            let clamped = Self.clamp(fontScale)
+            if clamped != fontScale {
+                fontScale = clamped
+                return
+            }
+            UserDefaults.standard.set(Double(clamped), forKey: "wechat_font_scale")
+        }
+    }
+
+    private init() {
+        let saved = UserDefaults.standard.double(forKey: "wechat_font_scale")
+        self.fontScale = saved > 0 ? Self.clamp(CGFloat(saved)) : 1.0
+    }
+
+    static func clamp(_ value: CGFloat) -> CGFloat {
+        let rounded = (value * 100).rounded() / 100
+        return min(maxScale, max(minScale, rounded))
+    }
+
+    func zoomIn() {
+        fontScale = Self.clamp(fontScale + Self.step)
+    }
+
+    func zoomOut() {
+        fontScale = Self.clamp(fontScale - Self.step)
+    }
+
+    func resetZoom() {
+        fontScale = 1.0
+    }
+
+    var percentageLabel: String {
+        "\(Int((fontScale * 100).rounded()))%"
+    }
+}
+
+private struct WeChatFontScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1.0
+}
+
+extension EnvironmentValues {
+    var wechatFontScale: CGFloat {
+        get { self[WeChatFontScaleKey.self] }
+        set { self[WeChatFontScaleKey.self] = newValue }
+    }
+}
+
+struct WeChatScaledFontModifier: ViewModifier {
+    @Environment(\.wechatFontScale) private var scale
+    let size: CGFloat
+    let weight: Font.Weight
+    let design: Font.Design
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: (size * scale).rounded(.toNearestOrAwayFromZero), weight: weight, design: design))
+    }
+}
+
+extension View {
+    func wechatFont(_ size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
+        modifier(WeChatScaledFontModifier(size: size, weight: weight, design: design))
+    }
+}
+
+// MARK: - Distinct WeChat Relay Brand Logo (Deep Teal-Emerald + Chat Bubbles + Relay Waves)
+
+struct WeChatRelayLogoView: View {
+    var size: CGFloat = 48
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.05, green: 0.68, blue: 0.56),
+                            Color(red: 0.06, green: 0.36, blue: 0.44),
+                            Color(red: 0.06, green: 0.18, blue: 0.29)
+                        ],
+                        startPoint: .topTrailing,
+                        endPoint: .bottomLeading
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: max(0.8, size * 0.02))
+                )
+
+            // Back chat bubble (mint-cyan)
+            Ellipse()
+                .fill(Color(red: 0.62, green: 0.96, blue: 0.88).opacity(0.92))
+                .frame(width: size * 0.46, height: size * 0.36)
+                .offset(x: -size * 0.12, y: -size * 0.06)
+
+            // Front chat bubble (pure white)
+            Ellipse()
+                .fill(Color.white.opacity(0.97))
+                .frame(width: size * 0.42, height: size * 0.33)
+                .offset(x: size * 0.10, y: size * 0.11)
+
+            // Relay signal arcs at top-right
+            Circle()
+                .trim(from: 0.72, to: 0.98)
+                .stroke(Color(red: 0.42, green: 0.98, blue: 0.76), style: StrokeStyle(lineWidth: max(1.2, size * 0.045), lineCap: .round))
+                .frame(width: size * 0.34, height: size * 0.34)
+                .offset(x: size * 0.14, y: -size * 0.16)
+
+            Circle()
+                .trim(from: 0.72, to: 0.98)
+                .stroke(Color(red: 0.42, green: 0.98, blue: 0.76).opacity(0.65), style: StrokeStyle(lineWidth: max(1.0, size * 0.038), lineCap: .round))
+                .frame(width: size * 0.52, height: size * 0.52)
+                .offset(x: size * 0.14, y: -size * 0.16)
+
+            // Front bubble eyes
+            Circle()
+                .fill(Color(red: 0.06, green: 0.32, blue: 0.40))
+                .frame(width: size * 0.075, height: size * 0.075)
+                .offset(x: size * 0.03, y: size * 0.11)
+            Circle()
+                .fill(Color(red: 0.06, green: 0.32, blue: 0.40))
+                .frame(width: size * 0.075, height: size * 0.075)
+                .offset(x: size * 0.17, y: size * 0.11)
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel("WeChat Relay Logo")
+    }
+}
+
 // MARK: - Official macOS WeChat 4.x Adaptive Color Palette
 
 enum WeChatTheme {
