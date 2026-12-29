@@ -17,6 +17,7 @@ chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 rcgen = "0.13"
+reqwest.workspace = true
 rusqlite.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

@@ -1,6 +1,13 @@
 mod cache;
+mod integrations;
 mod sync;
 mod tls;
+mod updater;
+
+use integrations::{
+    AuditEntry, AuditLogger, AuthScope, RelayMetrics, WebhookDispatcher, parse_tool_allowlist,
+    spawn_bonjour_advertiser,
+};
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -56,6 +63,22 @@ struct Args {
     #[arg(long, env = "WECHAT_RELAY_TOKEN")]
     token: Option<String>,
 
+    /// Optional read-only Bearer token (allows reading chats/messages/status/cache, blocks sending/deleting/recalling)
+    #[arg(long, env = "WECHAT_RELAY_READONLY_TOKEN")]
+    readonly_token: Option<String>,
+
+    /// Optional comma-separated tool allowlist (e.g. "wechat_status,list_recent_chats,fetch_messages_by_chat")
+    #[arg(long, env = "WECHAT_RELAY_ALLOWED_TOOLS")]
+    allowed_tools: Option<String>,
+
+    /// Outbound webhook URL(s) for push notifications (ntfy.sh, Discord, Slack, or generic JSON; comma-separated or repeatable)
+    #[arg(long = "webhook-url", env = "WECHAT_RELAY_WEBHOOK_URLS", value_delimiter = ',')]
+    webhook_urls: Vec<String>,
+
+    /// Disable local Bonjour (_wechat-relay._tcp) mDNS advertisement
+    #[arg(long, default_value_t = false, env = "WECHAT_RELAY_NO_BONJOUR")]
+    no_bonjour: bool,
+
     /// Unread polling interval in milliseconds (0 disables background polling)
     #[arg(long, default_value_t = 3500, env = "WECHAT_RELAY_POLL_MS")]
     poll_interval_ms: u64,
@@ -87,6 +110,22 @@ struct Args {
     /// Path to PEM TLS private key (used with --tls-cert; implies --tls)
     #[arg(long, env = "WECHAT_RELAY_TLS_KEY")]
     tls_key: Option<PathBuf>,
+
+    /// Enable automatic background self-updates from GitHub Releases (exits cleanly so launchd restarts on new version)
+    #[arg(long, env = "WECHAT_RELAY_AUTO_UPDATE", default_value_t = false)]
+    auto_update: bool,
+
+    /// Auto-update check interval in minutes (minimum 5, default 60)
+    #[arg(long, env = "WECHAT_RELAY_UPDATE_INTERVAL_MINS", default_value_t = 60)]
+    update_interval_mins: u64,
+
+    /// GitHub repository for release updates (owner/repo)
+    #[arg(long, env = "WECHAT_RELAY_UPDATE_REPO", default_value = updater::DEFAULT_UPDATE_REPO)]
+    update_repo: String,
+
+    /// Check for a newer release once, install if available, and exit
+    #[arg(long, default_value_t = false)]
+    self_update: bool,
 }
 
 struct AppState {
@@ -96,6 +135,8 @@ struct AppState {
     idempotency: IdempotencyCache,
     events_tx: broadcast::Sender<SequencedEvent>,
     token: Option<String>,
+    readonly_token: Option<String>,
+    allowed_tools: Option<HashSet<String>>,
     host_name: String,
     started_at: Instant,
     heartbeat_secs: u64,
@@ -103,12 +144,23 @@ struct AppState {
     tls_enabled: bool,
     tls_fingerprint_sha256: Option<String>,
     auth_limiter: tls::AuthRateLimiter,
+    audit: AuditLogger,
+    webhooks: WebhookDispatcher,
+    metrics: Arc<RelayMetrics>,
     last_http_activity: AtomicU64,
     mcp_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+    updater: updater::AutoUpdater,
 }
 
 #[derive(Deserialize)]
 struct TokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateCheckQuery {
+    apply: Option<bool>,
+    force: Option<bool>,
     token: Option<String>,
 }
 
@@ -205,22 +257,43 @@ fn extract_client_key(headers: &HeaderMap) -> String {
     "direct".to_string()
 }
 
+/// Resolve the AuthScope (`Full` or `ReadOnly`) for a request.
+/// If neither `--token` nor `--readonly-token` is configured, grants `Full` access.
+fn resolve_auth_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Option<AuthScope> {
+    if state.token.is_none() && state.readonly_token.is_none() {
+        return Some(AuthScope::Full);
+    }
+    if state.token.is_some() && check_auth(&state.token, headers, query_token) {
+        return Some(AuthScope::Full);
+    }
+    if state.readonly_token.is_some() && check_auth(&state.readonly_token, headers, query_token) {
+        return Some(AuthScope::ReadOnly);
+    }
+    None
+}
+
 fn check_auth_rate_limited(
     state: &AppState,
     headers: &HeaderMap,
     query_token: Option<&str>,
-) -> Result<(), StatusCode> {
-    if state.token.is_none() {
-        return Ok(());
+) -> Result<AuthScope, StatusCode> {
+    if state.token.is_none() && state.readonly_token.is_none() {
+        return Ok(AuthScope::Full);
     }
     let client_key = extract_client_key(headers);
     if state.auth_limiter.check_locked(&client_key).is_some() {
+        state.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    if check_auth(&state.token, headers, query_token) {
+    if let Some(scope) = resolve_auth_scope(state, headers, query_token) {
         state.auth_limiter.record_success(&client_key);
-        Ok(())
+        Ok(scope)
     } else {
+        state.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
         if state.auth_limiter.record_failure(&client_key) {
             warn!(
                 "Auth rate limit triggered: temporarily locked out client '{}'",
@@ -229,6 +302,31 @@ fn check_auth_rate_limited(
         }
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+fn check_command_allowed(state: &AppState, scope: AuthScope, cmd: &WeChatCommand) -> Result<(), ToolResponse> {
+    let tool_name = cmd.tool_name();
+    if scope == AuthScope::ReadOnly && !cmd.is_read_only() {
+        return Err(ToolResponse::err(
+            "forbidden_readonly",
+            format!(
+                "Tool '{}' is blocked for read-only tokens. Use a full-access token to mutate or send.",
+                tool_name
+            ),
+        ));
+    }
+    if let Some(ref allowlist) = state.allowed_tools {
+        if !allowlist.contains(tool_name) {
+            return Err(ToolResponse::err(
+                "forbidden_tool_not_allowed",
+                format!(
+                    "Tool '{}' is not in WECHAT_RELAY_ALLOWED_TOOLS allowlist.",
+                    tool_name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Option<&str>) -> bool {
@@ -259,6 +357,7 @@ fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Optio
 }
 
 fn publish_event(state: &AppState, event: RelayEvent) -> SequencedEvent {
+    state.webhooks.dispatch_event(&event, &state.host_name, &state.metrics);
     let sequenced = state.event_log.record(event);
     let _ = state.events_tx.send(sequenced.clone());
     sequenced
@@ -373,6 +472,37 @@ async fn main() {
         .init();
 
     let args = Args::parse();
+
+    let updater = updater::AutoUpdater::new(updater::UpdateConfig {
+        enabled: args.auto_update,
+        interval_mins: args.update_interval_mins,
+        repo: args.update_repo.clone(),
+    });
+
+    if args.self_update {
+        match updater.apply_latest_update(false).await {
+            Ok(Some(new_ver)) => {
+                println!(
+                    "Updated wechat-relay from v{} to v{}.",
+                    updater::CURRENT_VERSION,
+                    new_ver
+                );
+                std::process::exit(0);
+            }
+            Ok(None) => {
+                println!(
+                    "wechat-relay v{} is already up to date.",
+                    updater::CURRENT_VERSION
+                );
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("Self-update failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     let engine = Arc::new(WeChatEngine::new());
     let (events_tx, _) = broadcast::channel::<SequencedEvent>(512);
     let heartbeat_secs = args.heartbeat_secs.clamp(5, 90);
@@ -419,6 +549,16 @@ async fn main() {
         None
     };
 
+    let audit_path = db_path
+        .parent()
+        .map(|p| p.join("audit.jsonl"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/wechat-relay-audit.jsonl"));
+    let audit = AuditLogger::open(audit_path);
+    let webhooks = WebhookDispatcher::new(args.webhook_urls.clone());
+    let metrics = Arc::new(RelayMetrics::default());
+    let allowed_tools = parse_tool_allowlist(args.allowed_tools.as_deref());
+    let bonjour_host = host_name.clone();
+
     let state = Arc::new(AppState {
         engine: engine.clone(),
         cache,
@@ -426,6 +566,8 @@ async fn main() {
         idempotency: IdempotencyCache::default(),
         events_tx: events_tx.clone(),
         token: args.token.clone(),
+        readonly_token: args.readonly_token.clone(),
+        allowed_tools,
         host_name,
         started_at: Instant::now(),
         heartbeat_secs,
@@ -437,9 +579,19 @@ async fn main() {
             Duration::from_secs(60),
             Duration::from_secs(60),
         ),
+        audit,
+        webhooks,
+        metrics,
         last_http_activity: AtomicU64::new(0),
         mcp_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        updater: updater.clone(),
     });
+
+    updater.spawn_background_loop();
+
+    if !args.no_bonjour {
+        spawn_bonjour_advertiser(&bonjour_host, args.bind.port(), loaded_tls.is_some());
+    }
 
     // Spawn periodic heartbeat broadcaster (keeps Cloudflare Tunnel / Tailscale / NAT alive)
     {
@@ -668,7 +820,13 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(serve_desktop_ui))
+        .route("/manifest.webmanifest", get(serve_pwa_manifest))
+        .route("/sw.js", get(serve_pwa_sw))
         .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
+        .route("/api/v1/update/status", get(update_status_handler))
+        .route("/api/v1/update/check", post(update_check_handler))
+        .route("/api/v1/audit", get(audit_handler))
         .route("/api/v1/status", get(status_handler))
         .route("/api/v1/instances", get(instances_handler))
         .route("/api/v1/chats", get(chats_handler))
@@ -780,7 +938,101 @@ async fn serve_desktop_ui() -> Html<&'static str> {
     Html(DESKTOP_UI_HTML)
 }
 
+async fn serve_pwa_manifest() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        serde_json::json!({
+            "name": "WeChat Relay",
+            "short_name": "WeChat Relay",
+            "description": "Remote macOS WeChat client powered by WeChat Relay",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#191919",
+            "theme_color": "#07C160",
+            "icons": [
+                {
+                    "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%2307C160'/%3E%3Ccircle cx='50' cy='58' r='22' fill='%23fff'/%3E%3Ccircle cx='80' cy='74' r='18' fill='%23e8f8ee'/%3E%3C/svg%3E",
+                    "sizes": "128x128",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable"
+                }
+            ]
+        })
+        .to_string(),
+    )
+}
+
+async fn serve_pwa_sw() -> impl IntoResponse {
+    let sw = r#"
+const CACHE = 'wechat-relay-v1';
+self.addEventListener('install', (e) => { self.skipWaiting(); });
+self.addEventListener('activate', (e) => { e.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.pathname === '/' || url.pathname === '/manifest.webmanifest') {
+    e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+  }
+});
+"#;
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        sw,
+    )
+}
+
+async fn metrics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
+    }
+    let stats = state.cache.stats().ok();
+    let cached_chats = stats.as_ref().map(|s| s.total_chats).unwrap_or(0);
+    let cached_messages = stats.as_ref().map(|s| s.total_messages).unwrap_or(0);
+    let body = state.metrics.render_prometheus(
+        state.started_at.elapsed().as_secs(),
+        state.events_tx.receiver_count(),
+        state.event_log.latest_seq(),
+        cached_chats,
+        cached_messages,
+    );
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn audit_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if let Err(code) = check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        return (code, "Unauthorized").into_response();
+    }
+    let entries = state.audit.tail(200);
+    (
+        StatusCode::OK,
+        Json(ToolResponse::ok_value(json!({
+            "count": entries.len(),
+            "entries": entries,
+        }))),
+    )
+        .into_response()
+}
+
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let upd = state.updater.snapshot();
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -803,9 +1055,95 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
             "tls_enabled": state.tls_enabled,
             "tls_fingerprint_sha256": state.tls_fingerprint_sha256,
             "public_url": state.public_url,
+            "auto_update": upd.auto_update_enabled,
+            "latest_version": upd.latest_version,
+            "update_available": upd.update_available,
             "timestamp": Utc::now(),
         })),
     )
+}
+
+async fn update_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> impl IntoResponse {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Unauthorized" })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "update": state.updater.snapshot(),
+        })),
+    )
+}
+
+async fn update_check_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UpdateCheckQuery>,
+) -> impl IntoResponse {
+    if resolve_auth_scope(&state, &headers, q.token.as_deref()) != Some(AuthScope::Full) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Full-access token required" })),
+        );
+    }
+    let apply = q.apply.unwrap_or(false);
+    let force = q.force.unwrap_or(false);
+    if apply {
+        match state.updater.apply_latest_update(force).await {
+            Ok(Some(new_ver)) => {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    std::process::exit(0);
+                });
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "restarting": true,
+                        "updated_to": new_ver,
+                        "update": state.updater.snapshot(),
+                    })),
+                )
+            }
+            Ok(None) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "restarting": false,
+                    "message": "Already up to date",
+                    "update": state.updater.snapshot(),
+                })),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": e,
+                    "update": state.updater.snapshot(),
+                })),
+            ),
+        }
+    } else {
+        match state.updater.check_for_update().await {
+            Ok(st) => (StatusCode::OK, Json(json!({ "ok": true, "update": st }))),
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": e,
+                    "update": state.updater.snapshot(),
+                })),
+            ),
+        }
+    }
 }
 
 async fn sync_handler(
@@ -813,7 +1151,7 @@ async fn sync_handler(
     headers: HeaderMap,
     Query(q): Query<SyncQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -864,7 +1202,7 @@ async fn status_handler(
     headers: HeaderMap,
     Query(q): Query<PidTokenQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -885,7 +1223,7 @@ async fn instances_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -905,7 +1243,7 @@ async fn chats_handler(
     headers: HeaderMap,
     Query(q): Query<ChatsQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -929,7 +1267,7 @@ async fn messages_handler(
     headers: HeaderMap,
     Query(q): Query<MessagesQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -992,7 +1330,7 @@ async fn avatar_handler(
     headers: HeaderMap,
     Query(q): Query<AvatarQuery>,
 ) -> Response {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     let trimmed = q.name.trim();
@@ -1019,7 +1357,7 @@ async fn cache_chats_handler(
     headers: HeaderMap,
     Query(q): Query<PidTokenQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -1047,7 +1385,7 @@ async fn cache_messages_handler(
     headers: HeaderMap,
     Query(q): Query<MessagesQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -1078,7 +1416,7 @@ async fn cache_search_handler(
     headers: HeaderMap,
     Query(q): Query<CacheSearchQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -1108,7 +1446,7 @@ async fn cache_stats_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
@@ -1132,11 +1470,32 @@ async fn invoke_handler(
     Query(q): Query<TokenQuery>,
     Json(req): Json<InvokeRequest>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ToolResponse::err("unauthorized", "Invalid or missing bearer token.")),
-        );
+    state.metrics.http_requests_total.fetch_add(1, Ordering::Relaxed);
+    let scope = match check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(ToolResponse::err(
+                    "unauthorized",
+                    "Invalid or missing bearer token (or temporarily rate-limited).",
+                )),
+            );
+        }
+    };
+    let client_key = extract_client_key(&headers);
+    if let Err(denied) = check_command_allowed(&state, scope, &req.command) {
+        state.audit.record(&AuditEntry {
+            timestamp: Utc::now(),
+            client: client_key,
+            scope,
+            tool: req.command.tool_name().to_string(),
+            read_only: req.command.is_read_only(),
+            ok: false,
+            error_code: denied.error_code.clone(),
+            pid: req.command.pid(),
+        });
+        return (StatusCode::FORBIDDEN, Json(denied));
     }
     touch_http_activity(&state);
 
@@ -1150,7 +1509,7 @@ async fn invoke_handler(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     });
-    let resp = execute_and_broadcast(&state, request_id, idempotency_key, req.command).await;
+    let resp = execute_and_broadcast(&state, request_id, idempotency_key, req.command, scope, client_key).await;
     (StatusCode::OK, Json(resp))
 }
 
@@ -1159,7 +1518,10 @@ async fn execute_and_broadcast(
     request_id: String,
     idempotency_key: Option<String>,
     command: WeChatCommand,
+    scope: AuthScope,
+    client_key: String,
 ) -> ToolResponse {
+    state.metrics.tool_invocations_total.fetch_add(1, Ordering::Relaxed);
     if let Some(ref key) = idempotency_key {
         if let Some(cached) = state.idempotency.get(key) {
             return cached;
@@ -1167,6 +1529,7 @@ async fn execute_and_broadcast(
     }
 
     let tool_name = command.tool_name().to_string();
+    let is_ro = command.is_read_only();
     let requested_pid = command.pid();
     let sent_info = match &command {
         WeChatCommand::ReplyToMessagesByChat {
@@ -1182,6 +1545,19 @@ async fn execute_and_broadcast(
     let resp = tokio::task::spawn_blocking(move || eng.execute(command))
         .await
         .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
+    if !resp.ok {
+        state.metrics.tool_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+    state.audit.record(&AuditEntry {
+        timestamp: Utc::now(),
+        client: client_key,
+        scope,
+        tool: tool_name.clone(),
+        read_only: is_ro,
+        ok: resp.ok,
+        error_code: resp.error_code.clone(),
+        pid: requested_pid,
+    });
 
     let resolved_pid = resp
         .fields
@@ -1233,14 +1609,16 @@ async fn ws_handler(
     headers: HeaderMap,
     Query(q): Query<WsConnectQuery>,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let scope = match check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let client_key = extract_client_key(&headers);
     let initial_pid = q.pid;
     let initial_chat = q.active_chat;
     let initial_last_seq = q.last_seq;
     ws.on_upgrade(move |socket| {
-        handle_ws_client(socket, state, initial_pid, initial_chat, initial_last_seq)
+        handle_ws_client(socket, state, initial_pid, initial_chat, initial_last_seq, scope, client_key)
     })
 }
 
@@ -1287,6 +1665,8 @@ async fn handle_ws_client(
     initial_pid: Option<i32>,
     initial_chat: Option<String>,
     initial_last_seq: Option<u64>,
+    scope: AuthScope,
+    client_key: String,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut events_rx = state.events_tx.subscribe();
@@ -1499,14 +1879,22 @@ async fn handle_ws_client(
                     }
                     let st = state.clone();
                     let tx = reply_tx.clone();
+                    let ck = client_key.clone();
                     tokio::spawn(async move {
-                        let response = execute_and_broadcast(
-                            &st,
-                            request_id.clone(),
-                            idempotency_key,
-                            command,
-                        )
-                        .await;
+                        let response = match check_command_allowed(&st, scope, &command) {
+                            Ok(()) => {
+                                execute_and_broadcast(
+                                    &st,
+                                    request_id.clone(),
+                                    idempotency_key,
+                                    command,
+                                    scope,
+                                    ck,
+                                )
+                                .await
+                            }
+                            Err(denied) => denied,
+                        };
                         let _ = tx
                             .send(WsServerMessage::Result {
                                 request_id,
@@ -1588,10 +1976,19 @@ async fn media_upload_handler(
     Query(q): Query<MediaUploadQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    let scope = match check_auth_rate_limited(&state, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(json!({"ok": false, "error_code": "unauthorized", "error": "Invalid or missing bearer token."})),
+            );
+        }
+    };
+    if scope == AuthScope::ReadOnly {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"ok": false, "error_code": "unauthorized", "error": "Invalid or missing bearer token."})),
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error_code": "forbidden_readonly", "error": "Media upload requires a full-access token."})),
         );
     }
     if body.is_empty() {
@@ -1638,7 +2035,7 @@ async fn media_by_id_handler(
     Query(q): Query<TokenQuery>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     let safe = sanitize_filename(&id);
@@ -1662,7 +2059,7 @@ async fn media_file_handler(
     headers: HeaderMap,
     Query(q): Query<MediaFileQuery>,
 ) -> Response {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     let requested = PathBuf::from(&q.path);
@@ -1831,7 +2228,12 @@ async fn handle_mcp_single_request(
                             .and_then(|v| v.to_str().ok())
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty());
-                        let tool_resp = execute_and_broadcast(state, req_id, idem_key, cmd).await;
+                        let scope = resolve_auth_scope(state, headers, None).unwrap_or(AuthScope::Full);
+                        let client_key = extract_client_key(headers);
+                        let tool_resp = match check_command_allowed(state, scope, &cmd) {
+                            Ok(()) => execute_and_broadcast(state, req_id, idem_key, cmd, scope, client_key).await,
+                            Err(denied) => denied,
+                        };
                         let result_val = wechat_protocol::build_mcp_tool_result(&tool_resp);
                         json!({
                             "jsonrpc": "2.0",
@@ -2183,7 +2585,7 @@ async fn mcp_delete_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if !check_auth(&state.token, &headers, q.token.as_deref()) {
+    if check_auth_rate_limited(&state, &headers, q.token.as_deref()).is_err() {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {

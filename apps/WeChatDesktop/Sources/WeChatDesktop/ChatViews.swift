@@ -688,6 +688,17 @@ struct ChatDetailView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: showInfoDrawer)
+        .onChange(of: client.activeChat) { oldChat, newChat in
+            if let oldChat {
+                client.setDraft(draftText, for: oldChat)
+            }
+            draftText = newChat.map { client.draft(for: $0) } ?? ""
+        }
+        .onChange(of: draftText) { _, newValue in
+            if let active = client.activeChat {
+                client.setDraft(newValue, for: active)
+            }
+        }
         .sheet(isPresented: $showForwardSheet) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {

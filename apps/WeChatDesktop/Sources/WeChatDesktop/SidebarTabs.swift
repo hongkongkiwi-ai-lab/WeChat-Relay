@@ -932,7 +932,8 @@ struct GlobalSearchTabView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .fixedSize()
+                .frame(width: 220)
+                .layoutPriority(1)
 
                 Button("Search") { runSearch() }
                     .buttonStyle(.borderedProminent)
@@ -1014,6 +1015,8 @@ struct SettingsTabView: View {
     @ObservedObject private var displaySettings = WeChatDisplaySettings.shared
     @State private var probeResult: String? = nil
     @State private var isProbing = false
+    @State private var newProfileName = ""
+    @State private var showQRSheet = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1149,6 +1152,44 @@ struct SettingsTabView: View {
                     }
                 }
 
+                Section("Saved Relay Profiles (Home · Office · Remote Tunnel)") {
+                    if client.relayProfiles.isEmpty {
+                        Text("Save multiple relay servers to switch in one click.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(client.relayProfiles) { profile in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(profile.name).font(.system(size: 13, weight: .medium))
+                                    Text(profile.relayURL).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Connect") {
+                                    client.switchToProfile(profile)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button(role: .destructive) {
+                                    client.deleteProfile(profile)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    HStack {
+                        TextField("Profile name (e.g. Home Mac, Office Tunnel)", text: $newProfileName)
+                        Button("Save Current") {
+                            client.saveCurrentProfile(name: newProfileName)
+                            newProfileName = ""
+                        }
+                        .disabled(newProfileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
                 Section("Host WeChat Instances (\(client.instances.count))") {
                     if !client.instances.isEmpty {
                         Picker("Target WeChat Instance", selection: Binding(
@@ -1165,8 +1206,14 @@ struct SettingsTabView: View {
                         Text("No WeChat instances detected on host.")
                             .foregroundStyle(.secondary)
                     }
-                    Button("Refresh Instances") {
-                        Task { await client.refreshInstances() }
+                    HStack {
+                        Button("Refresh Instances") {
+                            Task { await client.refreshInstances() }
+                        }
+                        Button("Remote Login QR") {
+                            showQRSheet = true
+                            Task { await client.fetchLoginQR() }
+                        }
                     }
                 }
 
@@ -1195,5 +1242,40 @@ struct SettingsTabView: View {
         }
         .background(WeChatTheme.chatCanvas)
         .onAppear { Task { await client.loadCacheStats() } }
+        .sheet(isPresented: $showQRSheet) {
+            VStack(spacing: 14) {
+                HStack {
+                    Text("Remote WeChat Login QR")
+                        .font(.headline)
+                    Spacer()
+                    if let state = client.loginState {
+                        Text(state)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let img = client.loginQRImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 320, maxHeight: 360)
+                        .cornerRadius(8)
+                } else {
+                    ProgressView("Capturing WeChat window from host...")
+                        .frame(width: 280, height: 220)
+                }
+                HStack {
+                    Button("Refresh QR") {
+                        Task { await client.fetchLoginQR() }
+                    }
+                    Spacer()
+                    Button("Close") { showQRSheet = false }
+                        .buttonStyle(.borderedProminent)
+                        .tint(WeChatTheme.green)
+                }
+            }
+            .padding(20)
+            .frame(minWidth: 360)
+        }
     }
 }

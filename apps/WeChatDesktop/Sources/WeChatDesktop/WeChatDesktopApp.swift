@@ -301,8 +301,15 @@ struct RootWorkspaceView: View {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 53 && flags.isEmpty { // Escape
+                if client.quotedMessage != nil {
+                    Task { @MainActor in client.quotedMessage = nil }
+                    return nil
+                }
+                return event
+            }
             let isCmd = flags.contains(.command) && !flags.contains(.control) && !flags.contains(.option)
-            guard isCmd, let chars = event.charactersIgnoringModifiers else { return event }
+            guard isCmd, let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
             switch chars {
             case "=", "+":
                 Task { @MainActor in displaySettings.zoomIn() }
@@ -312,6 +319,24 @@ struct RootWorkspaceView: View {
                 return nil
             case "0":
                 Task { @MainActor in displaySettings.resetZoom() }
+                return nil
+            case "1":
+                Task { @MainActor in selectedTab = .chats }
+                return nil
+            case "2":
+                Task { @MainActor in selectedTab = .contacts }
+                return nil
+            case "3":
+                Task { @MainActor in selectedTab = .favorites }
+                return nil
+            case "4":
+                Task { @MainActor in selectedTab = .moments }
+                return nil
+            case "5", "k":
+                Task { @MainActor in selectedTab = .search }
+                return nil
+            case "6", ",":
+                Task { @MainActor in selectedTab = .settings }
                 return nil
             default:
                 return event

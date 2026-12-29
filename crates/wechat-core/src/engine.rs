@@ -49,6 +49,7 @@ impl WeChatEngine {
         match cmd {
             WeChatCommand::WechatStatus { pid } => self.wechat_status(pid),
             WeChatCommand::ListWechatInstances {} => self.list_wechat_instances(),
+            WeChatCommand::GetLoginQr { pid } => self.get_login_qr(pid),
             WeChatCommand::ListRecentChats {
                 limit,
                 unread_only,
@@ -371,12 +372,22 @@ impl WeChatEngine {
 
         let mut dark_mode = None;
         let mut active_chat = None;
+        let mut login_state = if instances.is_empty() {
+            Some("not_running".to_string())
+        } else if screen_locked {
+            Some("locked".to_string())
+        } else {
+            None
+        };
         if screen_recording_granted {
             for (idx, inst) in instances.iter_mut().enumerate() {
                 if let Ok(win) = find_main_window(Some(inst.pid)) {
                     if let Ok(snap) = WindowSnapshot::capture(win, false) {
                         if idx == 0 {
                             dark_mode = Some(snap.is_dark_mode());
+                            if login_state.is_none() {
+                                login_state = Some(crate::vision::detect_login_state(&snap));
+                            }
                         }
                         let layout = MainWindowLayout::detect(&snap);
                         let title = detect_active_chat_title(&snap, &layout);
@@ -397,8 +408,42 @@ impl WeChatEngine {
             ui_language: None,
             instances,
             active_chat,
+            login_state,
         };
         Ok(ToolResponse::ok_value(serde_json::to_value(status).unwrap()))
+    }
+
+    pub fn get_login_qr(&self, pid: Option<i32>) -> Result<ToolResponse> {
+        let _guard = self.gui_lock.lock();
+        if !ffi::is_screen_recording_granted() {
+            return Err(WeChatError::new(
+                "screen_recording_denied",
+                "Screen Recording permission is required to capture the WeChat login QR window.",
+            ));
+        }
+        let win = find_main_window(pid)?;
+        let snap = WindowSnapshot::capture(win, false)?;
+        let login_state = crate::vision::detect_login_state(&snap);
+        let full = Rect::new(0.0, 0.0, snap.window.bounds.width, snap.window.bounds.height);
+        let (rgba, w, h) = snap.crop_rgba_logical(full);
+        let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+            return Err(WeChatError::new(
+                "capture_failed",
+                "Failed to construct RGBA image from WeChat window snapshot.",
+            ));
+        };
+        let mut png_bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| WeChatError::new("encode_failed", format!("PNG encode failed: {e}")))?;
+        let image_base64 = wechat_protocol::encode_base64(&png_bytes);
+        Ok(ToolResponse::ok_value(json!({
+            "login_state": login_state,
+            "width": w,
+            "height": h,
+            "mime_type": "image/png",
+            "image_base64": image_base64,
+        })))
     }
 
     pub fn list_wechat_instances(&self) -> Result<ToolResponse> {

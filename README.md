@@ -48,14 +48,15 @@ cargo build --release --workspace
 
 ### 2. Run the 2-Way Relay on the Host Mac (running official WeChat)
 ```bash
-# Local only:
-./target/release/wechat-relay
+# One-line setup on your dedicated Host / AI Mac (downloads latest release + installs auto-updating LaunchAgent):
+curl -fsSL https://raw.githubusercontent.com/hongkongkiwi-ai-lab/WeChat-Relay/main/scripts/install.sh | bash -s -- \
+  --relay-service --bind 0.0.0.0:8765 --token my-secret-token --tls --skip-app
 
-# Encrypted LAN / Tailscale with native TLS 1.3 (auto-generates self-signed ECDSA P-256 cert + prints SHA-256 fingerprint):
-./target/release/wechat-relay --bind 0.0.0.0:8765 --token my-secret-token --tls
+# Or run manually with native TLS 1.3 + background auto-updates:
+./target/release/wechat-relay --bind 0.0.0.0:8765 --token my-secret-token --tls --auto-update
 
-# Or install as a background macOS LaunchAgent with TLS + Bearer auth:
-./scripts/install-launchagent.sh --bind 0.0.0.0:8765 --token my-secret-token --tls
+# Check / apply an update manually anytime:
+wechat-relay --self-update
 ```
 
 ### 3. Launch the Native SwiftUI macOS WeChat Clone (or Built-in Web Client!)
@@ -81,7 +82,9 @@ Print ready-to-paste client configs for all major MCP clients:
 ```
 
 ## Relay HTTP & WebSocket API
-- `GET /health` — Relay health & subscriber count
+- `GET /health` — Relay health, version, auto-update status, & subscriber count
+- `GET /api/v1/update/status` — Auto-update status (`current_version`, `latest_version`, `update_available`, `last_checked_at`)
+- `POST /api/v1/update/check?apply=true` — Trigger an on-demand update check (or apply & restart with `apply=true`)
 - `GET /api/v1/instances` — List all running WeChat instances on the host Mac (with PID, window title, active chat)
 - `GET /api/v1/status?pid=<PID>` — Permissions, Dark/Light mode, and active chat
 - `GET /api/v1/chats?pid=<PID>&limit=20` — Live sidebar chats (also synced to SQLite)

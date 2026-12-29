@@ -112,6 +112,10 @@ final class WeChatRelayClient: ObservableObject {
     @Published var lastEventSeq: UInt64 = 0
     @Published var latencyMs: Int? = nil
     @Published var networkStatus: String = "Online"
+    @Published var drafts: [String: String] = [:]
+    @Published var relayProfiles: [RelayProfile] = []
+    @Published var loginQRImage: NSImage? = nil
+    @Published var loginState: String? = nil
 
     private var wsTask: URLSessionWebSocketTask?
     private var heartbeatTask: Task<Void, Never>?
@@ -145,6 +149,13 @@ final class WeChatRelayClient: ObservableObject {
         self.relayURL = initialURL
         self.token = initialToken
         self.tlsPinnedFingerprint = initialFp
+        if let savedDrafts = UserDefaults.standard.dictionary(forKey: "wechat_relay_drafts") as? [String: String] {
+            self.drafts = savedDrafts
+        }
+        if let data = UserDefaults.standard.data(forKey: "wechat_relay_profiles"),
+           let decoded = try? JSONDecoder().decode([RelayProfile].self, from: data) {
+            self.relayProfiles = decoded
+        }
 
         let delegate = RelayTLSDelegate(pinnedFingerprint: initialFp)
         self.tlsDelegate = delegate
@@ -1485,5 +1496,81 @@ final class WeChatNotificationDelegate: NSObject, UNUserNotificationCenterDelega
             return
         }
         completionHandler()
+    }
+}
+
+struct RelayProfile: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var relayURL: String
+    var token: String
+    var tlsPinnedFingerprint: String
+}
+
+extension WeChatRelayClient {
+    func draft(for chatName: String) -> String {
+        drafts[chatName] ?? ""
+    }
+
+    func setDraft(_ text: String, for chatName: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if drafts.removeValue(forKey: chatName) != nil {
+                UserDefaults.standard.set(drafts, forKey: "wechat_relay_drafts")
+            }
+        } else if drafts[chatName] != text {
+            drafts[chatName] = text
+            UserDefaults.standard.set(drafts, forKey: "wechat_relay_drafts")
+        }
+    }
+
+    func saveCurrentProfile(name: String) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return }
+        if let idx = relayProfiles.firstIndex(where: { $0.name.caseInsensitiveCompare(cleanName) == .orderedSame }) {
+            relayProfiles[idx].relayURL = relayURL
+            relayProfiles[idx].token = token
+            relayProfiles[idx].tlsPinnedFingerprint = tlsPinnedFingerprint
+        } else {
+            relayProfiles.append(RelayProfile(
+                name: cleanName,
+                relayURL: relayURL,
+                token: token,
+                tlsPinnedFingerprint: tlsPinnedFingerprint
+            ))
+        }
+        persistProfiles()
+    }
+
+    func switchToProfile(_ profile: RelayProfile) {
+        relayURL = profile.relayURL
+        token = profile.token
+        tlsPinnedFingerprint = profile.tlsPinnedFingerprint
+        connect(resetSeq: true)
+    }
+
+    func deleteProfile(_ profile: RelayProfile) {
+        relayProfiles.removeAll { $0.id == profile.id }
+        persistProfiles()
+    }
+
+    private func persistProfiles() {
+        if let data = try? JSONEncoder().encode(relayProfiles) {
+            UserDefaults.standard.set(data, forKey: "wechat_relay_profiles")
+        }
+    }
+
+    func fetchLoginQR() async {
+        let res = await invoke(tool: "get_login_qr", args: [:])
+        if let state = res["login_state"] as? String {
+            loginState = state
+        }
+        if let b64 = res["image_base64"] as? String,
+           let data = Data(base64Encoded: b64),
+           let img = NSImage(data: data) {
+            loginQRImage = img
+        } else if let err = res["error"] as? String {
+            lastError = err
+        }
     }
 }

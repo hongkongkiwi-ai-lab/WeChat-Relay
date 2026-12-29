@@ -167,6 +167,9 @@ pub struct WeChatStatus {
     pub ui_language: Option<String>,
     pub instances: Vec<WeChatInstance>,
     pub active_chat: Option<String>,
+    /// Login state of the WeChat host window: "logged_in", "qr_login", "locked", or "not_running".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_state: Option<String>,
 }
 
 /// Single chat row in WeChat's left sidebar.

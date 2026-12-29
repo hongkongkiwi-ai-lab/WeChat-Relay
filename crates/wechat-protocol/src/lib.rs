@@ -170,7 +170,7 @@ mod tests {
     fn mcp_catalog_resources_prompts_and_negotiation() {
         // 31 live WeChat tools + 3 instant SQLite cache tools = 34
         let tools = all_mcp_tools();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 35);
         assert!(tools.iter().any(|t| t["name"] == "list_cached_chats"));
         assert!(tools.iter().any(|t| t["name"] == "get_cached_messages"));
         assert!(tools.iter().any(|t| t["name"] == "search_cached_messages"));

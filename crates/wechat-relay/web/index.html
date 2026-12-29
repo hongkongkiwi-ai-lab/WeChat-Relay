@@ -2,8 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WeChat Desktop Clone · Local Relay</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#07c160" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="WeChat Relay" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <title>WeChat Relay · Web Client</title>
   <style>
     :root {
       --rail-bg: #2e2e2e;
@@ -432,6 +437,27 @@
       border: 1px solid var(--border); background: var(--card-bg); color: var(--text-primary);
       padding: 0 10px; font-size: 13px; outline: none;
     }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.55);
+      display: none; align-items: center; justify-content: center; z-index: 900;
+      backdrop-filter: blur(4px);
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: min(440px, 92vw); background: var(--card-bg); color: var(--text-primary);
+      border: 1px solid var(--border); border-radius: 12px; padding: 20px;
+      box-shadow: 0 16px 40px rgba(0,0,0,0.35); display: flex; flex-direction: column; gap: 12px;
+    }
+    .modal-card h3 { font-size: 16px; font-weight: 600; }
+    .modal-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+    .modal-field input {
+      height: 36px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--chat-bg); color: var(--text-primary); padding: 0 10px; font-size: 13px; outline: none;
+    }
+    .modal-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+    .lightbox-img { max-width: 90vw; max-height: 85vh; border-radius: 8px; box-shadow: 0 12px 36px rgba(0,0,0,0.6); }
+    .tool-btn.recording { background: var(--badge-red); color: #fff; border-color: var(--badge-red); }
   </style>
 </head>
 <body>
@@ -497,6 +523,7 @@
       <div class="composer-toolbar">
         <button class="tool-btn" id="btn-attach" title="Upload & send image/file">📎 File</button>
         <input type="file" id="file-input" style="display:none;" multiple />
+        <button class="tool-btn" id="btn-voice" title="Record & send voice message">🎙️ Voice</button>
         <button class="tool-btn" id="btn-emoji" title="Insert WeChat emoji">😊 Emoji</button>
         <span id="relay-status-text" style="margin-left:auto;">Connecting to relay...</span>
       </div>
@@ -508,11 +535,47 @@
     </div>
   </main>
 
+  <div class="modal-backdrop" id="settings-modal">
+    <div class="modal-card">
+      <h3>WeChat Relay Settings &amp; Auth</h3>
+      <div class="modal-field">
+        <label for="cfg-relay">Relay Server URL</label>
+        <input id="cfg-relay" type="url" placeholder="https://relay.example.com" />
+      </div>
+      <div class="modal-field">
+        <label for="cfg-token">Bearer Token (Full or Read-Only)</label>
+        <input id="cfg-token" type="password" placeholder="Leave empty if relay has no token" />
+      </div>
+      <div class="modal-row">
+        <span>Desktop Push Notifications</span>
+        <input id="cfg-notify" type="checkbox" />
+      </div>
+      <div class="modal-row">
+        <span>Sound Alert on New Messages</span>
+        <input id="cfg-sound" type="checkbox" />
+      </div>
+      <div class="modal-actions">
+        <button class="header-btn" id="btn-cfg-qr">Remote QR Login</button>
+        <button class="header-btn" id="btn-cfg-cancel">Cancel</button>
+        <button class="send-btn" id="btn-cfg-save">Save &amp; Reconnect</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="lightbox-modal">
+    <img id="lightbox-img" class="lightbox-img" alt="Preview" />
+  </div>
+
 <script>
 (() => {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
   const params = new URLSearchParams(window.location.search);
-  const relayBase = (params.get("relay") || window.location.origin).replace(/\/+$/, "");
-  const token = params.get("token") || localStorage.getItem("wechat_relay_token") || "";
+  let relayBase = (params.get("relay") || localStorage.getItem("wechat_relay_url") || window.location.origin).replace(/\/+$/, "");
+  let token = params.get("token") || localStorage.getItem("wechat_relay_token") || "";
+  let notifyEnabled = localStorage.getItem("wechat_relay_notify") === "1";
+  let soundEnabled = localStorage.getItem("wechat_relay_sound") !== "0";
 
   let ws = null;
   let pending = new Map();
@@ -1369,15 +1432,105 @@
     const res = await invoke("get_chat_info", { chat_name: activeChat });
     alert(JSON.stringify(res, null, 2));
   };
-  document.getElementById("btn-settings").onclick = () => {
-    const t = prompt("Enter Relay Bearer Token (leave empty if none):", token);
-    if (t !== null) {
-      localStorage.setItem("wechat_relay_token", t.trim());
-      const u = new URL(window.location.href);
-      u.searchParams.delete("token");
-      window.location.href = u.toString();
+  const elSettingsModal = document.getElementById("settings-modal");
+  const elCfgRelay = document.getElementById("cfg-relay");
+  const elCfgToken = document.getElementById("cfg-token");
+  const elCfgNotify = document.getElementById("cfg-notify");
+  const elCfgSound = document.getElementById("cfg-sound");
+  const elLightbox = document.getElementById("lightbox-modal");
+  const elLightboxImg = document.getElementById("lightbox-img");
+  const elVoiceBtn = document.getElementById("btn-voice");
+  let mediaRecorder = null;
+  let voiceChunks = [];
+
+  function openSettingsModal() {
+    elCfgRelay.value = relayBase;
+    elCfgToken.value = token;
+    elCfgNotify.checked = notifyEnabled;
+    elCfgSound.checked = soundEnabled;
+    elSettingsModal.classList.add("open");
+    setTimeout(() => elCfgToken.focus(), 50);
+  }
+  function closeModals() {
+    elSettingsModal.classList.remove("open");
+    elLightbox.classList.remove("open");
+  }
+  window.openLightbox = (src) => {
+    elLightboxImg.src = src;
+    elLightbox.classList.add("open");
+  };
+  elLightbox.onclick = () => elLightbox.classList.remove("open");
+
+  document.getElementById("btn-settings").onclick = openSettingsModal;
+  document.getElementById("btn-cfg-cancel").onclick = closeModals;
+  document.getElementById("btn-cfg-save").onclick = () => {
+    const newRelay = (elCfgRelay.value || window.location.origin).trim().replace(/\/+$/, "");
+    const newTok = (elCfgToken.value || "").trim();
+    notifyEnabled = elCfgNotify.checked;
+    soundEnabled = elCfgSound.checked;
+    if (notifyEnabled && "Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission();
+    }
+    relayBase = newRelay;
+    token = newTok;
+    localStorage.setItem("wechat_relay_url", relayBase);
+    localStorage.setItem("wechat_relay_token", token);
+    localStorage.setItem("wechat_relay_notify", notifyEnabled ? "1" : "0");
+    localStorage.setItem("wechat_relay_sound", soundEnabled ? "1" : "0");
+    closeModals();
+    reconnectDelay = 1000;
+    connect();
+  };
+  document.getElementById("btn-cfg-qr").onclick = async () => {
+    elStatus.textContent = "Fetching WeChat login QR from host...";
+    const res = await invoke("get_login_qr", {});
+    if (res && res.ok && res.image_base64) {
+      closeModals();
+      window.openLightbox(`data:${res.mime_type || "image/png"};base64,${res.image_base64}`);
+    } else {
+      alert(res && res.error ? res.error : "Unable to capture login QR");
     }
   };
+  elVoiceBtn.onclick = async () => {
+    if (!activeChat) { alert("Select a chat first."); return; }
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+      elVoiceBtn.classList.remove("recording");
+      elVoiceBtn.textContent = "🎙️ Voice";
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceChunks = [];
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) voiceChunks.push(e.data); };
+      mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        const blob = new Blob(voiceChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+        const ext = (blob.type.includes("mp4") || blob.type.includes("aac")) ? "m4a" : "webm";
+        const file = new File([blob], `voice-${Date.now()}.${ext}`, { type: blob.type });
+        await uploadAndSendFiles([file]);
+      };
+      mediaRecorder.start();
+      elVoiceBtn.classList.add("recording");
+      elVoiceBtn.textContent = "⏹ Stop";
+    } catch (e) {
+      alert("Microphone access denied: " + (e.message || e));
+    }
+  };
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      elSearch.focus();
+      elSearch.select();
+    } else if (e.key === "Escape") {
+      closeModals();
+    }
+  });
+  // Auto-open auth modal if relay requires a token and none is saved
+  fetch(`${relayBase}/health`).then(r => r.json()).then(h => {
+    if (h && h.auth_required && !token) openSettingsModal();
+  }).catch(() => {});
   elSearch.oninput = renderChats;
   elInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {

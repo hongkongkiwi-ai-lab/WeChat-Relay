@@ -10,6 +10,10 @@ pub enum WeChatCommand {
         pid: Option<i32>,
     },
     ListWechatInstances {},
+    GetLoginQr {
+        #[serde(default)]
+        pid: Option<i32>,
+    },
 
     // ── Inbox, Reading & Polling ──
     ListRecentChats {
@@ -374,6 +378,7 @@ impl WeChatCommand {
         match self {
             Self::WechatStatus { .. } => "wechat_status",
             Self::ListWechatInstances {} => "list_wechat_instances",
+            Self::GetLoginQr { .. } => "get_login_qr",
             Self::ListRecentChats { .. } => "list_recent_chats",
             Self::PollUnreadUpdates { .. } => "poll_unread_updates",
             Self::FetchMessagesByChat { .. } => "fetch_messages_by_chat",
@@ -406,11 +411,35 @@ impl WeChatCommand {
         }
     }
 
+    /// Return whether this command is strictly read-only (safe for read-only scoped tokens).
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::WechatStatus { .. }
+                | Self::ListWechatInstances {}
+                | Self::GetLoginQr { .. }
+                | Self::ListRecentChats { .. }
+                | Self::PollUnreadUpdates { .. }
+                | Self::FetchMessagesByChat { .. }
+                | Self::SearchChatMessages { .. }
+                | Self::SearchChatHistory { .. }
+                | Self::DownloadChatMedia { .. }
+                | Self::ReadChatLink { .. }
+                | Self::GetChatInfo { .. }
+                | Self::ListContacts { .. }
+                | Self::ListFriendRequests { .. }
+                | Self::ReadMoments { .. }
+                | Self::ListFavorites { .. }
+                | Self::TranscribeVoice { .. }
+        )
+    }
+
     /// Return the explicitly targeted WeChat PID, if any.
     pub fn pid(&self) -> Option<i32> {
         match self {
             Self::ListWechatInstances {} => None,
             Self::WechatStatus { pid }
+            | Self::GetLoginQr { pid }
             | Self::ListRecentChats { pid, .. }
             | Self::PollUnreadUpdates { pid, .. }
             | Self::FetchMessagesByChat { pid, .. }
@@ -448,6 +477,7 @@ impl WeChatCommand {
         match self {
             Self::ListWechatInstances {} => {}
             Self::WechatStatus { pid }
+            | Self::GetLoginQr { pid }
             | Self::ListRecentChats { pid, .. }
             | Self::PollUnreadUpdates { pid, .. }
             | Self::FetchMessagesByChat { pid, .. }

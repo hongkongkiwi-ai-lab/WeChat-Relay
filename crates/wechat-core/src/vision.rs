@@ -830,16 +830,13 @@ pub fn parse_chat_messages(
             }
         }
 
+        let msg_type = classify_message_type(&txt, is_voice).to_string();
         messages.push(ChatMessage {
             sender,
             text: txt,
             time: current_time.clone(),
             sender_name: None,
-            msg_type: if is_voice == Some(true) {
-                Some("voice".to_string())
-            } else {
-                Some("text".to_string())
-            },
+            msg_type: Some(msg_type),
             is_voice,
             voice_transcribed: if is_voice == Some(true) {
                 Some(false)
@@ -854,6 +851,76 @@ pub fn parse_chat_messages(
     }
 
     messages
+}
+
+/// Classify rich WeChat message types (video, location, contact_card, mini_program, red_packet,
+/// transfer, file, link, image, sticker, voice, text) from OCR text.
+pub fn classify_message_type(txt: &str, is_voice: Option<bool>) -> &'static str {
+    if is_voice == Some(true) {
+        return "voice";
+    }
+    let t = txt.trim();
+    let lower = t.to_lowercase();
+    if t.contains("[视频]") || lower.contains("[video]") {
+        return "video";
+    }
+    if t.contains("[位置]") || lower.contains("[location]") || lower.contains("shared location") {
+        return "location";
+    }
+    if t.contains("[名片]") || t.contains("个人名片") || lower.contains("[contact card]") || lower.contains("contact card") {
+        return "contact_card";
+    }
+    if t.contains("[小程序]") || t.contains("小程序") || lower.contains("[mini program]") || lower.contains("mini program") {
+        return "mini_program";
+    }
+    if t.contains("[微信红包]") || t.contains("微信红包") || lower.contains("red packet") {
+        return "red_packet";
+    }
+    if t.contains("[转账]") || t.contains("微信转账") || lower.contains("wechat transfer") || lower.contains("transfer to you") {
+        return "transfer";
+    }
+    if t.contains("[动画表情]") || lower.contains("[sticker]") {
+        return "sticker";
+    }
+    if t.contains("[图片]") || lower.contains("[photo]") || lower.contains("[image]") {
+        return "image";
+    }
+    if t.contains("[文件]") || lower.contains("[file]") {
+        return "file";
+    }
+    if t.contains("[链接]") || lower.contains("[link]") || lower.starts_with("http://") || lower.starts_with("https://") {
+        return "link";
+    }
+    "text"
+}
+
+/// Detect whether a captured WeChat window is showing the QR login screen, lock screen, or logged-in chat UI.
+pub fn detect_login_state(snap: &WindowSnapshot) -> String {
+    let w = snap.window.bounds.width;
+    let h = snap.window.bounds.height;
+    // WeChat macOS QR login window is typically narrow portrait (~280-360 x 380-460)
+    let full = Rect::new(0.0, 0.0, w, h);
+    let boxes = snap.ocr_rect(full);
+    let joined = boxes
+        .iter()
+        .map(|b| b.text.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if joined.contains("scan qr")
+        || joined.contains("scan to log in")
+        || joined.contains("扫码登录")
+        || joined.contains("扫一扫登录")
+        || joined.contains("log in") && w < 450.0
+        || joined.contains("switch account") && w < 450.0
+        || joined.contains("切换账号") && w < 450.0
+    {
+        return "qr_login".to_string();
+    }
+    if joined.contains("locked") && w < 450.0 || joined.contains("已锁定") {
+        return "locked".to_string();
+    }
+    "logged_in".to_string()
 }
 
 /// Directory storing cropped contact/group avatar PNGs.
@@ -964,5 +1031,19 @@ mod tests {
             px[2] = 90;
         }
         assert!(has_avatar_variance(&varied));
+    }
+
+    #[test]
+    fn classify_rich_message_types() {
+        assert_eq!(classify_message_type("hello", None), "text");
+        assert_eq!(classify_message_type("5\"", Some(true)), "voice");
+        assert_eq!(classify_message_type("[视频]", None), "video");
+        assert_eq!(classify_message_type("[位置] Central Park", None), "location");
+        assert_eq!(classify_message_type("[名片] Alice", None), "contact_card");
+        assert_eq!(classify_message_type("[小程序] Meituan", None), "mini_program");
+        assert_eq!(classify_message_type("[微信红包] Happy New Year", None), "red_packet");
+        assert_eq!(classify_message_type("[转账] ¥100", None), "transfer");
+        assert_eq!(classify_message_type("[文件] report.pdf", None), "file");
+        assert_eq!(classify_message_type("https://example.com", None), "link");
     }
 }

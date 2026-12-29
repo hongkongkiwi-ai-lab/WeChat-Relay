@@ -53,6 +53,18 @@ pub fn all_mcp_tools() -> Vec<Value> {
             true,
             false,
         ),
+        tool(
+            "get_login_qr",
+            "Capture the macOS WeChat login/QR window as a base64 PNG so remote clients can scan to re-login WeChat.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer", "description": "Optional WeChat process PID." }
+                }
+            }),
+            true,
+            false,
+        ),
         // ── Inbox, Reading & Polling ──
         tool(
             "list_recent_chats",
