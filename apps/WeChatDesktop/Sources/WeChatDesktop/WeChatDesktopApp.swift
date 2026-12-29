@@ -73,6 +73,7 @@ struct WeChatDesktopApp: App {
 struct RootWorkspaceView: View {
     @ObservedObject var client: WeChatRelayClient
     @ObservedObject var displaySettings: WeChatDisplaySettings
+    @ObservedObject private var lockManager = BiometricLockManager.shared
     @State private var selectedTab: AppTab = .chats
     @State private var chatSearch = ""
     @State private var keyMonitor: Any? = nil
@@ -179,6 +180,22 @@ struct RootWorkspaceView: View {
                     .accessibilityValue(client.selectedPid.map { "PID \($0)" } ?? "Auto")
                 }
 
+                if abs(displaySettings.fontScale - 1.0) > 0.005 {
+                    Button {
+                        displaySettings.resetZoom()
+                    } label: {
+                        Text(displaySettings.percentageLabel)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.85))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.14))
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click or press ⌘0 to reset text zoom to 100%")
+                }
+
                 RailButton(
                     icon: "line.3.horizontal",
                     title: "Settings",
@@ -202,8 +219,9 @@ struct RootWorkspaceView: View {
                         Text(issue == "accessibility"
                             ? "macOS Accessibility permission required for sending messages & clicking WeChat UI."
                             : "macOS Screen Recording permission required for reading WeChat chats & avatars.")
-                            .wechatFont(12, weight: .medium)
-                            .lineLimit(2)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer()
                         Button("Open System Settings") {
                             client.openPrivacySettings(kind: issue)
@@ -228,9 +246,10 @@ struct RootWorkspaceView: View {
                             .foregroundStyle(WeChatTheme.badgeRed)
                             .accessibilityHidden(true)
                         Text(client.statusMessage)
-                            .wechatFont(12)
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer()
                         Button("Auto-Discover") {
                             Task { _ = await client.discoverLocalRelay() }
@@ -257,10 +276,11 @@ struct RootWorkspaceView: View {
                                 searchText: $chatSearch,
                                 selectedTab: $selectedTab
                             )
-                            .frame(minWidth: 190, idealWidth: 268, maxWidth: 420)
+                            .frame(minWidth: 210, idealWidth: 256, maxWidth: 320)
 
                             ChatDetailView(client: client)
-                                .frame(minWidth: 340)
+                                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                                .layoutPriority(1)
                         }
                     case .contacts:
                         ContactsTabView(client: client, selectedTab: $selectedTab)
@@ -278,8 +298,16 @@ struct RootWorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .overlay {
+            if lockManager.isLocked {
+                BiometricLockOverlay(lockManager: lockManager)
+            }
+        }
         .onAppear {
             installZoomKeyMonitor()
+            if lockManager.isLocked {
+                lockManager.authenticate()
+            }
         }
         .onDisappear {
             if let monitor = keyMonitor {
@@ -302,24 +330,23 @@ struct RootWorkspaceView: View {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if event.keyCode == 53 && flags.isEmpty { // Escape
+                var handled = false
                 if client.quotedMessage != nil {
                     Task { @MainActor in client.quotedMessage = nil }
-                    return nil
+                    handled = true
                 }
-                return event
+                if client.isMultiSelectMode {
+                    Task { @MainActor in
+                        client.isMultiSelectMode = false
+                        client.selectedMessageIds.removeAll()
+                    }
+                    handled = true
+                }
+                return handled ? nil : event
             }
             let isCmd = flags.contains(.command) && !flags.contains(.control) && !flags.contains(.option)
             guard isCmd, let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
             switch chars {
-            case "=", "+":
-                Task { @MainActor in displaySettings.zoomIn() }
-                return nil
-            case "-", "_":
-                Task { @MainActor in displaySettings.zoomOut() }
-                return nil
-            case "0":
-                Task { @MainActor in displaySettings.resetZoom() }
-                return nil
             case "1":
                 Task { @MainActor in selectedTab = .chats }
                 return nil
@@ -377,6 +404,53 @@ struct RailButton: View {
         .accessibilityLabel(title)
         .accessibilityValue(badge > 0 ? "\(badge) unread" : "")
         .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+struct BiometricLockOverlay: View {
+    @ObservedObject var lockManager: BiometricLockManager
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea()
+            VStack(spacing: 16) {
+                WeChatRelayLogoView(size: 56)
+                Text("WeChat Relay Locked")
+                    .font(.system(size: 18, weight: .semibold))
+                Text("Authenticate with Touch ID or your Mac password to continue.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 280)
+                if let err = lockManager.authError {
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(WeChatTheme.badgeRed)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 280)
+                }
+                Button {
+                    lockManager.authenticate()
+                } label: {
+                    Label(
+                        lockManager.isAuthenticating ? "Authenticating…" : "Unlock with Touch ID",
+                        systemImage: "touchid"
+                    )
+                    .font(.system(size: 13, weight: .medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(WeChatTheme.green)
+                .disabled(lockManager.isAuthenticating)
+            }
+            .padding(32)
+            .background(WeChatTheme.surface.opacity(0.95))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .shadow(color: Color.black.opacity(0.18), radius: 24, y: 10)
+        }
     }
 }
 

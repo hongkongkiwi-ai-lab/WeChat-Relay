@@ -7,8 +7,8 @@ import SwiftUI
 @MainActor
 final class WeChatDisplaySettings: ObservableObject {
     static let shared = WeChatDisplaySettings()
-    static let minScale: CGFloat = 0.80
-    static let maxScale: CGFloat = 2.00
+    static let minScale: CGFloat = 0.85
+    static let maxScale: CGFloat = 1.40
     static let step: CGFloat = 0.10
 
     @Published var fontScale: CGFloat {
@@ -292,6 +292,7 @@ final class AvatarCache: ObservableObject {
         req.timeoutInterval = 8
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(token, forHTTPHeaderField: "X-Relay-Token")
         }
 
         Task {

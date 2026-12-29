@@ -142,7 +142,7 @@ struct ContactsTabView: View {
                 }
                 .background(WeChatTheme.sidebarBackground)
             }
-            .frame(minWidth: 180, idealWidth: 268, maxWidth: 380)
+            .frame(minWidth: 210, idealWidth: 256, maxWidth: 320)
 
             // Right Pane: Official Contact Profile Card or Action Form
             ZStack {
@@ -167,7 +167,8 @@ struct ContactsTabView: View {
                     }
                 }
             }
-            .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
         }
         .onAppear {
             Task {
@@ -885,7 +886,8 @@ struct FavoritesTabView: View {
                     .background(WeChatTheme.chatCanvas)
                 }
             }
-            .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
         }
         .onAppear { Task { await client.loadFavorites() } }
     }
@@ -1013,6 +1015,8 @@ struct GlobalSearchTabView: View {
 struct SettingsTabView: View {
     @ObservedObject var client: WeChatRelayClient
     @ObservedObject private var displaySettings = WeChatDisplaySettings.shared
+    @StateObject private var bonjour = DesktopBonjourBrowser()
+    @ObservedObject private var lockManager = BiometricLockManager.shared
     @State private var probeResult: String? = nil
     @State private var isProbing = false
     @State private var newProfileName = ""
@@ -1152,6 +1156,59 @@ struct SettingsTabView: View {
                     }
                 }
 
+                Section("Security") {
+                    Toggle("Require Touch ID / Password on Launch", isOn: $lockManager.requireLockOnLaunch)
+                        .font(.system(size: 13))
+                    Text("Locks WeChat Relay behind Touch ID or your macOS login password when the app opens.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    if lockManager.requireLockOnLaunch {
+                        Button("Lock Now") {
+                            lockManager.isLocked = true
+                            lockManager.authenticate()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Section("Discovered LAN Relays (Bonjour)") {
+                    HStack {
+                        Text(bonjour.isScanning ? "Scanning _wechat-relay._tcp on local network…" : "Local network relay discovery")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(bonjour.isScanning ? "Stop" : "Scan") {
+                            if bonjour.isScanning { bonjour.stop() } else { bonjour.start() }
+                        }
+                        .controlSize(.small)
+                    }
+                    if bonjour.discoveredRelays.isEmpty {
+                        Text("No LAN relays discovered yet.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(bonjour.discoveredRelays) { relay in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(relay.name)
+                                        .font(.system(size: 13, weight: .medium))
+                                    Text(relay.url)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Use & Connect") {
+                                    client.relayURL = relay.url
+                                    client.connect(resetSeq: true)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WeChatTheme.green)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
                 Section("Saved Relay Profiles (Home · Office · Remote Tunnel)") {
                     if client.relayProfiles.isEmpty {
                         Text("Save multiple relay servers to switch in one click.")
@@ -1241,7 +1298,13 @@ struct SettingsTabView: View {
             .scrollContentBackground(.hidden)
         }
         .background(WeChatTheme.chatCanvas)
-        .onAppear { Task { await client.loadCacheStats() } }
+        .onAppear {
+            Task { await client.loadCacheStats() }
+            bonjour.start()
+        }
+        .onDisappear {
+            bonjour.stop()
+        }
         .sheet(isPresented: $showQRSheet) {
             VStack(spacing: 14) {
                 HStack {
