@@ -1,5 +1,3 @@
-mod tools;
-
 use std::sync::Arc;
 
 use clap::Parser;
@@ -13,7 +11,7 @@ use wechat_protocol::{InvokeRequest, ToolResponse, WeChatCommand};
 #[command(
     name = "wechat-mcp",
     version,
-    about = "Rust MCP server for WeChat (29 tools). Runs locally on macOS or proxies to a remote wechat-relay."
+    about = "Rust MCP server for WeChat (31 tools). Runs locally on macOS or proxies to a remote wechat-relay."
 )]
 struct Args {
     /// Optional remote wechat-relay URL (e.g. http://192.168.1.50:8765). If omitted, runs locally on this Mac.
@@ -175,7 +173,7 @@ async fn main() {
             "tools/list" => JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
-                result: Some(json!({ "tools": tools::all_mcp_tools() })),
+                result: Some(json!({ "tools": wechat_protocol::all_mcp_tools() })),
                 error: None,
             },
             "tools/call" => {

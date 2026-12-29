@@ -79,6 +79,7 @@ PLIST
 
 echo "==> Loading LaunchAgent $LABEL..."
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+sleep 1
 launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
 echo "==> wechat-relay is now running on http://${BIND_ADDR}"
 echo "    Logs: ${LOG_DIR}/stdout.log"

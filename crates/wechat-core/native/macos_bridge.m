@@ -99,6 +99,14 @@ bool wm_list_wechat_windows(int32_t filter_pid, WmWindowInfo **out_list, size_t 
             }
         }
 
+        // Exclude our own WeChatDesktop clone app (which has CFBundleDisplayName = "WeChat")
+        NSMutableSet<NSNumber *> *excludedPids = [NSMutableSet set];
+        NSArray<NSRunningApplication *> *cloneApps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.hongkongkiwi.wechat-relay.desktop"];
+        for (NSRunningApplication *app in cloneApps) {
+            [excludedPids addObject:@(app.processIdentifier)];
+        }
+
         CFArrayRef cfWindows = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
         if (!cfWindows) return false;
         NSArray<NSDictionary *> *windows = CFBridgingRelease(cfWindows);
@@ -110,6 +118,7 @@ bool wm_list_wechat_windows(int32_t filter_pid, WmWindowInfo **out_list, size_t 
             int32_t pid = pidNum ? [pidNum intValue] : 0;
 
             if (filter_pid > 0 && pid != filter_pid) continue;
+            if ([excludedPids containsObject:@(pid)]) continue;
 
             BOOL isWechat = [wechatPids containsObject:@(pid)] ||
                             [owner isEqualToString:@"WeChat"] ||

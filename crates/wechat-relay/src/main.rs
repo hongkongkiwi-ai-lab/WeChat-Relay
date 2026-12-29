@@ -989,16 +989,7 @@ async fn mcp_http_handler(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": [
-                    {"name": "wechat_status", "description": "Check macOS permissions and running WeChat instances", "inputSchema": {"type": "object", "properties": {"pid": {"type": "integer"}}}},
-                    {"name": "list_wechat_instances", "description": "List all running WeChat macOS instances", "inputSchema": {"type": "object", "properties": {}}},
-                    {"name": "list_recent_chats", "description": "Read recent WeChat sidebar chats", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "unread_only": {"type": "boolean"}, "pid": {"type": "integer"}}}},
-                    {"name": "poll_unread_updates", "description": "Poll WeChat sidebar for unread deltas", "inputSchema": {"type": "object", "properties": {"reset_baseline": {"type": "boolean"}, "pid": {"type": "integer"}}}},
-                    {"name": "fetch_messages_by_chat", "description": "Read messages from a chat", "inputSchema": {"type": "object", "required": ["chat_name"], "properties": {"chat_name": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "pid": {"type": "integer"}}}},
-                    {"name": "reply_to_messages_by_chat", "description": "Send text, files, audio, images, or @mentions to a chat", "inputSchema": {"type": "object", "required": ["chat_name"], "properties": {"chat_name": {"type": "string"}, "messages": {"type": "array", "items": {"type": "string"}}, "file_paths": {"type": "array", "items": {"type": "string"}}, "pid": {"type": "integer"}}}},
-                    {"name": "send_sticker", "description": "Send a sticker/emoji via file, emoji code, or favorite index", "inputSchema": {"type": "object", "required": ["chat_name"], "properties": {"chat_name": {"type": "string"}, "file_path": {"type": "string"}, "emoji_code": {"type": "string"}, "favorite_index": {"type": "integer"}, "pid": {"type": "integer"}}}},
-                    {"name": "transcribe_voice", "description": "Transcribe a voice bubble via Audio-to-Text", "inputSchema": {"type": "object", "required": ["chat_name"], "properties": {"chat_name": {"type": "string"}, "query": {"type": "string"}, "pid": {"type": "integer"}}}}
-                ]
+                "tools": wechat_protocol::all_mcp_tools()
             }
         }),
         "tools/call" => {

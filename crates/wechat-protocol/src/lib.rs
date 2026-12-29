@@ -1,9 +1,11 @@
 pub mod commands;
 pub mod events;
+pub mod mcp_tools;
 pub mod types;
 
 pub use commands::*;
 pub use events::*;
+pub use mcp_tools::all_mcp_tools;
 pub use types::*;
 
 #[cfg(test)]
