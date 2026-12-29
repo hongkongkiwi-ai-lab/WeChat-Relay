@@ -288,8 +288,6 @@ struct ChatDetailView: View {
     @State private var forwardSearch = ""
     @State private var forwardSelectedChats: Set<String> = []
     @State private var forwardManualInput = ""
-    @State private var isMultiSelectMode = false
-    @State private var selectedMessageIds: Set<String> = []
     @State private var lightboxImage: NSImage? = nil
     @State private var isDropTargeted = false
 
@@ -359,17 +357,17 @@ struct ChatDetailView: View {
                         }
                         Spacer()
                         Button {
-                            isMultiSelectMode.toggle()
-                            if !isMultiSelectMode { selectedMessageIds.removeAll() }
+                            client.isMultiSelectMode.toggle()
+                            if !client.isMultiSelectMode { client.selectedMessageIds.removeAll() }
                         } label: {
-                            Image(systemName: isMultiSelectMode ? "checkmark.circle.fill" : "checklist")
+                            Image(systemName: client.isMultiSelectMode ? "checkmark.circle.fill" : "checklist")
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(isMultiSelectMode ? WeChatTheme.green : .primary.opacity(0.65))
+                                .foregroundStyle(client.isMultiSelectMode ? WeChatTheme.green : .primary.opacity(0.65))
                                 .frame(width: 28, height: 28)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
-                        .help(isMultiSelectMode ? "Exit Multi-Select" : "Select Messages")
+                        .help(client.isMultiSelectMode ? "Exit Multi-Select" : "Select Messages")
 
                         Button {
                             showInfoDrawer.toggle()
@@ -530,14 +528,14 @@ struct ChatDetailView: View {
                     .background(WeChatTheme.headerBackground)
 
                     // Multi-Select Batch Action Bar
-                    if isMultiSelectMode {
+                    if client.isMultiSelectMode {
                         HStack(spacing: 14) {
-                            Text("\(selectedMessageIds.count) selected")
+                            Text("\(client.selectedMessageIds.count) selected")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button {
-                                let chosen = client.messages.filter { selectedMessageIds.contains($0.id) }
+                                let chosen = client.messages.filter { client.selectedMessageIds.contains($0.id) }
                                 guard !chosen.isEmpty else { return }
                                 forwardTargetMessages = chosen
                                 forwardSelectedChats = []
@@ -551,16 +549,16 @@ struct ChatDetailView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(WeChatTheme.green)
                             .controlSize(.small)
-                            .disabled(selectedMessageIds.isEmpty)
+                            .disabled(client.selectedMessageIds.isEmpty)
 
                             Button(role: .destructive) {
-                                let chosen = client.messages.filter { selectedMessageIds.contains($0.id) }
+                                let chosen = client.messages.filter { client.selectedMessageIds.contains($0.id) }
                                 Task {
                                     for m in chosen {
                                         await client.deleteMessage(m)
                                     }
-                                    selectedMessageIds.removeAll()
-                                    isMultiSelectMode = false
+                                    client.selectedMessageIds.removeAll()
+                                    client.isMultiSelectMode = false
                                 }
                             } label: {
                                 Label("Delete", systemImage: "trash")
@@ -568,11 +566,11 @@ struct ChatDetailView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(selectedMessageIds.isEmpty)
+                            .disabled(client.selectedMessageIds.isEmpty)
 
                             Button("Cancel") {
-                                selectedMessageIds.removeAll()
-                                isMultiSelectMode = false
+                                client.selectedMessageIds.removeAll()
+                                client.isMultiSelectMode = false
                             }
                             .buttonStyle(.borderless)
                             .font(.system(size: 12))
@@ -794,8 +792,8 @@ struct ChatDetailView: View {
                         let msgs = forwardTargetMessages
                         showForwardSheet = false
                         forwardTargetMessages = []
-                        selectedMessageIds.removeAll()
-                        isMultiSelectMode = false
+                        client.selectedMessageIds.removeAll()
+                        client.isMultiSelectMode = false
                         Task {
                             for m in msgs {
                                 await client.forwardMessage(m, toChats: targets)
@@ -983,18 +981,18 @@ struct ChatDetailView: View {
             chatName: chatName,
             client: client,
             audioPlayer: audioPlayer,
-            isSelectMode: isMultiSelectMode,
-            isSelected: selectedMessageIds.contains(msg.id),
+            isSelectMode: client.isMultiSelectMode,
+            isSelected: client.selectedMessageIds.contains(msg.id),
             onToggleSelect: {
-                if selectedMessageIds.contains(msg.id) {
-                    selectedMessageIds.remove(msg.id)
+                if client.selectedMessageIds.contains(msg.id) {
+                    client.selectedMessageIds.remove(msg.id)
                 } else {
-                    selectedMessageIds.insert(msg.id)
+                    client.selectedMessageIds.insert(msg.id)
                 }
             },
             onEnterSelectMode: {
-                isMultiSelectMode = true
-                selectedMessageIds.insert(msg.id)
+                client.isMultiSelectMode = true
+                client.selectedMessageIds.insert(msg.id)
             },
             onQuote: { client.quotedMessage = msg },
             onForward: {
@@ -1538,6 +1536,8 @@ struct ChatInfoDrawerView: View {
     @Binding var isPresented: Bool
     @State private var newRemark = ""
     @State private var newGroupName = ""
+    @State private var newGroupRemark = ""
+    @State private var newMyAliasInGroup = ""
     @State private var newNotice = ""
     @State private var memberInput = ""
 
@@ -1739,6 +1739,44 @@ struct ChatInfoDrawerView: View {
                                     "confirm": true
                                 ])
                                 newNotice = ""
+                            }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("Group remark (private)...", text: $newGroupRemark)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                        Button("Save") {
+                            guard let chat = client.activeChat, !newGroupRemark.isEmpty else { return }
+                            let remark = newGroupRemark
+                            Task {
+                                _ = await client.invoke(tool: "edit_group_chat_info", args: [
+                                    "chat_name": chat,
+                                    "group_remark": remark
+                                ])
+                                newGroupRemark = ""
+                            }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("My alias in group...", text: $newMyAliasInGroup)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                        Button("Save") {
+                            guard let chat = client.activeChat, !newMyAliasInGroup.isEmpty else { return }
+                            let alias = newMyAliasInGroup
+                            Task {
+                                _ = await client.invoke(tool: "edit_group_chat_info", args: [
+                                    "chat_name": chat,
+                                    "my_alias_in_group": alias
+                                ])
+                                newMyAliasInGroup = ""
                             }
                         }
                         .controlSize(.small)

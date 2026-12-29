@@ -176,9 +176,18 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "search_cached_messages"));
 
         // Protocol version negotiation
-        assert_eq!(negotiate_mcp_protocol_version(Some("2025-06-18")), "2025-06-18");
-        assert_eq!(negotiate_mcp_protocol_version(Some("2024-11-05")), "2024-11-05");
-        assert_eq!(negotiate_mcp_protocol_version(Some("2099-01-01")), "2025-03-26");
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2025-06-18")),
+            "2025-06-18"
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2024-11-05")),
+            "2024-11-05"
+        );
+        assert_eq!(
+            negotiate_mcp_protocol_version(Some("2099-01-01")),
+            "2025-03-26"
+        );
         assert_eq!(negotiate_mcp_protocol_version(None), "2025-03-26");
 
         // Resources, templates, prompts
@@ -190,13 +199,18 @@ mod tests {
             &serde_json::json!({"chat_name": "Emily", "limit": 25}),
         )
         .unwrap();
-        assert!(rendered["messages"][0]["content"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Emily"));
+        assert!(
+            rendered["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Emily")
+        );
 
         // Helpers
-        assert_eq!(percent_decode("Team%20Chat%20%E4%B8%AD%E6%96%87"), "Team Chat 中文");
+        assert_eq!(
+            percent_decode("Team%20Chat%20%E4%B8%AD%E6%96%87"),
+            "Team Chat 中文"
+        );
         assert_eq!(encode_base64(b"wechat-relay"), "d2VjaGF0LXJlbGF5");
     }
 }

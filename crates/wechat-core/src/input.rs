@@ -5,7 +5,7 @@ use wechat_protocol::Rect;
 
 use crate::error::{Result, WeChatError};
 use crate::ffi::{self, NativeWindow};
-use crate::vision::{detect_active_chat_title, MainWindowLayout, WindowSnapshot};
+use crate::vision::{MainWindowLayout, WindowSnapshot, detect_active_chat_title};
 
 // macOS virtual keycodes
 pub const KEY_A: u16 = 0x00;
@@ -49,11 +49,44 @@ pub fn click_local(win: &NativeWindow, local_x: f64, local_y: f64) -> Result<()>
     let sy = win.bounds.y + local_y;
 
     let _ = ffi::post_slps_window_focus(win.pid, win.window_id, true);
-    ffi::post_mouse_event(win.pid, win.window_id, 5, sx, sy, local_x, local_y, 0, 0, true);
+    ffi::post_mouse_event(
+        win.pid,
+        win.window_id,
+        5,
+        sx,
+        sy,
+        local_x,
+        local_y,
+        0,
+        0,
+        true,
+    );
     sleep_ms(12);
-    ffi::post_mouse_event(win.pid, win.window_id, 1, sx, sy, local_x, local_y, 1, 0, true);
+    ffi::post_mouse_event(
+        win.pid,
+        win.window_id,
+        1,
+        sx,
+        sy,
+        local_x,
+        local_y,
+        1,
+        0,
+        true,
+    );
     sleep_ms(22);
-    ffi::post_mouse_event(win.pid, win.window_id, 2, sx, sy, local_x, local_y, 1, 0, true);
+    ffi::post_mouse_event(
+        win.pid,
+        win.window_id,
+        2,
+        sx,
+        sy,
+        local_x,
+        local_y,
+        1,
+        0,
+        true,
+    );
     sleep_ms(25);
     Ok(())
 }
@@ -65,11 +98,44 @@ pub fn right_click_local(win: &NativeWindow, local_x: f64, local_y: f64) -> Resu
     let sy = win.bounds.y + local_y;
 
     let _ = ffi::post_slps_window_focus(win.pid, win.window_id, true);
-    ffi::post_mouse_event(win.pid, win.window_id, 5, sx, sy, local_x, local_y, 0, 0, true);
+    ffi::post_mouse_event(
+        win.pid,
+        win.window_id,
+        5,
+        sx,
+        sy,
+        local_x,
+        local_y,
+        0,
+        0,
+        true,
+    );
     sleep_ms(15);
-    ffi::post_mouse_event(win.pid, win.window_id, 3, sx, sy, local_x, local_y, 1, 0, true);
+    ffi::post_mouse_event(
+        win.pid,
+        win.window_id,
+        3,
+        sx,
+        sy,
+        local_x,
+        local_y,
+        1,
+        0,
+        true,
+    );
     sleep_ms(25);
-    ffi::post_mouse_event(win.pid, win.window_id, 4, sx, sy, local_x, local_y, 1, 0, true);
+    ffi::post_mouse_event(
+        win.pid,
+        win.window_id,
+        4,
+        sx,
+        sy,
+        local_x,
+        local_y,
+        1,
+        0,
+        true,
+    );
     sleep_ms(40);
     Ok(())
 }
@@ -88,7 +154,17 @@ pub fn scroll_local(
 
     let _ = ffi::post_slps_window_focus(win.pid, win.window_id, true);
     for _ in 0..steps.max(1) {
-        ffi::post_scroll_event(win.pid, win.window_id, sx, sy, local_x, local_y, delta_y, 0, true);
+        ffi::post_scroll_event(
+            win.pid,
+            win.window_id,
+            sx,
+            sy,
+            local_x,
+            local_y,
+            delta_y,
+            0,
+            true,
+        );
         sleep_ms(30);
     }
     Ok(())
@@ -253,7 +329,11 @@ fn normalize_title(s: &str) -> String {
     // Strip trailing group member count like "Family (5)" -> "Family"
     let trimmed = s.trim();
     let base = if let Some(idx) = trimmed.rfind('(') {
-        if trimmed.ends_with(')') && trimmed[idx + 1..trimmed.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+        if trimmed.ends_with(')')
+            && trimmed[idx + 1..trimmed.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        {
             trimmed[..idx].trim()
         } else {
             trimmed

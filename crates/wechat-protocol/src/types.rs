@@ -121,11 +121,7 @@ impl Rect {
             return 0.0;
         }
         let union = self.width * self.height + other.width * other.height - inter;
-        if union > 0.0 {
-            inter / union
-        } else {
-            0.0
-        }
+        if union > 0.0 { inter / union } else { 0.0 }
     }
 
     pub fn clamp(&self, max_w: f64, max_h: f64) -> Rect {

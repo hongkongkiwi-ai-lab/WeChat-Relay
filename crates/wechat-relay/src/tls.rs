@@ -49,7 +49,8 @@ pub fn ensure_self_signed_cert(
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create TLS directory: {}", e))?;
     }
     if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create TLS key directory: {}", e))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create TLS key directory: {}", e))?;
     }
 
     let mut params = CertificateParams::default();
@@ -60,7 +61,9 @@ pub fn ensure_self_signed_cert(
 
     // Add standard loopback + host + LAN/Tailscale IP SANs
     params.subject_alt_names.push(SanType::DnsName(
-        "localhost".try_into().map_err(|e| format!("Invalid SAN: {}", e))?,
+        "localhost"
+            .try_into()
+            .map_err(|e| format!("Invalid SAN: {}", e))?,
     ));
     if !hostname.trim().is_empty() && hostname != "localhost" {
         if let Ok(ia5) = hostname.trim().try_into() {
@@ -71,17 +74,18 @@ pub fn ensure_self_signed_cert(
             params.subject_alt_names.push(SanType::DnsName(ia5));
         }
     }
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
+    params.subject_alt_names.push(SanType::IpAddress(IpAddr::V4(
+        std::net::Ipv4Addr::LOCALHOST,
+    )));
+    params.subject_alt_names.push(SanType::IpAddress(IpAddr::V6(
+        std::net::Ipv6Addr::LOCALHOST,
+    )));
     for ip in extra_ips {
         params.subject_alt_names.push(SanType::IpAddress(*ip));
     }
 
-    let key_pair = KeyPair::generate().map_err(|e| format!("Failed to generate TLS keypair: {}", e))?;
+    let key_pair =
+        KeyPair::generate().map_err(|e| format!("Failed to generate TLS keypair: {}", e))?;
     let cert = params
         .self_signed(&key_pair)
         .map_err(|e| format!("Failed to self-sign TLS certificate: {}", e))?;
@@ -239,7 +243,8 @@ mod tests {
 
     #[test]
     fn self_signed_cert_generates_valid_pem_and_sha256_fingerprint() {
-        let dir = std::env::temp_dir().join(format!("wechat-relay-tls-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("wechat-relay-tls-test-{}", uuid::Uuid::new_v4()));
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
         let ips = vec![IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50))];

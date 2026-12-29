@@ -16,6 +16,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("LocalAuthentication"),
+                .linkedFramework("Network"),
                 .linkedFramework("UserNotifications")
             ]
         )

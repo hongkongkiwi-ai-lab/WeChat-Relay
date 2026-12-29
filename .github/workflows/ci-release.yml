@@ -23,6 +23,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -35,6 +37,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-swiftpm-
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets
+
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
@@ -44,11 +52,17 @@ jobs:
       - name: Build WeChatDesktop.app & DMG
         run: bash scripts/bundle-desktop-app.sh --dmg
 
-      - name: Package CLI binaries tarball
+      - name: Verify WeChatMobile iOS Simulator build
+        working-directory: apps/WeChatMobile
+        run: xcodebuild -scheme WeChatMobile -destination 'generic/platform=iOS Simulator' build
+
+      - name: Package CLI binaries tarball & SHA-256 checksums
         run: |
           mkdir -p dist/bin
           cp target/release/wechat-relay target/release/wechat-mcp dist/bin/
           tar -czf dist/wechat-relay-macos-arm64.tar.gz -C dist/bin wechat-relay wechat-mcp
+          (cd dist && shasum -a 256 WeChatDesktop.dmg > WeChatDesktop.dmg.sha256)
+          (cd dist && shasum -a 256 wechat-relay-macos-arm64.tar.gz > wechat-relay-macos-arm64.tar.gz.sha256)
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -56,7 +70,9 @@ jobs:
           name: wechat-relay-macos-arm64
           path: |
             dist/WeChatDesktop.dmg
+            dist/WeChatDesktop.dmg.sha256
             dist/wechat-relay-macos-arm64.tar.gz
+            dist/wechat-relay-macos-arm64.tar.gz.sha256
 
       - name: Create GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -67,12 +83,16 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               dist/WeChatDesktop.dmg \
+              dist/WeChatDesktop.dmg.sha256 \
               dist/wechat-relay-macos-arm64.tar.gz \
+              dist/wechat-relay-macos-arm64.tar.gz.sha256 \
               --clobber
           else
             gh release create "$TAG" \
               dist/WeChatDesktop.dmg \
+              dist/WeChatDesktop.dmg.sha256 \
               dist/wechat-relay-macos-arm64.tar.gz \
+              dist/wechat-relay-macos-arm64.tar.gz.sha256 \
               --title "WeChat-Relay $TAG" \
               --generate-notes
           fi

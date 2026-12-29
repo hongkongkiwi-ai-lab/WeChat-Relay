@@ -193,6 +193,12 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>WeChatDesktop needs microphone access to record and send voice messages.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>WeChatDesktop discovers local WeChat Relay servers on your network via Bonjour.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_wechat-relay._tcp</string>
+    </array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

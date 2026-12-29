@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn tool(name: &str, description: &str, schema: Value, read_only: bool, destructive: bool) -> Value {
     json!({
@@ -727,7 +727,11 @@ pub fn render_mcp_prompt(name: &str, arguments: &Value) -> Option<Value> {
         "triage_unread" => {
             let limit = arguments
                 .get("limit")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .or_else(|| v.as_u64().map(|n| n as u32))
+                })
                 .unwrap_or(10);
             Some(json!({
                 "description": "Triage unread WeChat conversations and draft replies safely.",
@@ -755,7 +759,11 @@ pub fn render_mcp_prompt(name: &str, arguments: &Value) -> Option<Value> {
                 .unwrap_or("<chat_name>");
             let limit = arguments
                 .get("limit")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .or_else(|| v.as_u64().map(|n| n as u32))
+                })
                 .unwrap_or(30);
             Some(json!({
                 "description": format!("Summarize recent WeChat messages in '{}'.", chat_name),
@@ -891,7 +899,13 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn extract_inline_image(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, String)> {
     const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-    let candidate_keys = ["file_path", "saved_path", "path", "image_path", "local_path"];
+    let candidate_keys = [
+        "file_path",
+        "saved_path",
+        "path",
+        "image_path",
+        "local_path",
+    ];
     for key in candidate_keys {
         if let Some(p) = fields.get(key).and_then(|v| v.as_str()) {
             let lower = p.to_ascii_lowercase();

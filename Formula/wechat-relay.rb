@@ -2,7 +2,7 @@ class WechatRelay < Formula
   desc "2-way HTTPS/WSS WeChat Relay server + MCP server for macOS"
   homepage "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay"
   url "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay.git", branch: "main"
-  version "0.1.1"
+  version "0.2.0"
   license "MIT"
 
   depends_on "rust" => :build
@@ -15,7 +15,7 @@ class WechatRelay < Formula
   end
 
   service do
-    run [opt_bin/"wechat-relay", "--bind", "127.0.0.1:8765", "--auto-update"]
+    run [opt_bin/"wechat-relay", "--bind", "127.0.0.1:8765"]
     keep_alive true
     log_path var/"log/wechat-relay.log"
     error_log_path var/"log/wechat-relay.error.log"
@@ -25,6 +25,9 @@ class WechatRelay < Formula
     <<~EOS
       Grant Accessibility & Screen Recording permissions to wechat-relay (or your terminal)
       in System Settings -> Privacy & Security.
+
+      Updates are managed by Homebrew (run `brew upgrade wechat-relay`); `--auto-update` is
+      intentionally omitted from the Homebrew service so Homebrew Cellar binaries are not overwritten.
 
       For VPN-less remote access from iOS/iPadOS/Web over HTTPS:
         wechat-relay --bind 0.0.0.0:8765 --tls --token "$(openssl rand -hex 24)"
