@@ -1016,7 +1016,7 @@ fn has_avatar_variance(rgba: &[u8]) -> bool {
     let first = [rgba[0], rgba[1], rgba[2]];
     let mut varied = 0usize;
     let total = rgba.len() / 4;
-    for chunk in rgba.chunks_exact(4).step_by(4) {
+    for chunk in rgba.as_chunks::<4>().0.iter().step_by(4) {
         let diff = (chunk[0] as i32 - first[0] as i32).abs()
             + (chunk[1] as i32 - first[1] as i32).abs()
             + (chunk[2] as i32 - first[2] as i32).abs();
@@ -1084,7 +1084,7 @@ mod tests {
         assert!(!has_avatar_variance(&flat));
 
         let mut varied = vec![240u8; 40 * 40 * 4];
-        for px in varied.chunks_exact_mut(4).skip(40 * 10) {
+        for px in varied.as_chunks_mut::<4>().0.iter_mut().skip(40 * 10) {
             px[0] = 20;
             px[1] = 180;
             px[2] = 90;

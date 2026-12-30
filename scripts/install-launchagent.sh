@@ -9,7 +9,10 @@ set -euo pipefail
 #     [--tls-cert PATH --tls-key PATH] [--public-url URL] [--heartbeat-secs 25] \
 #     [--auto-update | --no-auto-update] [--update-interval-mins 60] [--from-release] [--uninstall]
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd || true)"
+ROOT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd || true)"
+fi
 REPO="hongkongkiwi-ai-lab/WeChat-Relay"
 LABEL="com.hongkongkiwi.wechat-relay"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
@@ -76,6 +79,11 @@ if [[ "$UNINSTALL" == "true" ]]; then
   exit 0
 fi
 
+if [[ ( -n "$TLS_CERT" && -z "$TLS_KEY" ) || ( -z "$TLS_CERT" && -n "$TLS_KEY" ) ]]; then
+  echo "error: --tls-cert and --tls-key must be specified together" >&2
+  exit 1
+fi
+
 mkdir -p "$BIN_DIR" "$LOG_DIR" "$HOME/Library/LaunchAgents"
 
 if [[ "$FROM_RELEASE" == "false" && -n "$ROOT_DIR" && -f "$ROOT_DIR/Cargo.toml" ]]; then
@@ -87,13 +95,25 @@ elif [[ ! -x "$BIN_PATH" || "$FROM_RELEASE" == "true" ]]; then
   echo "==> Downloading latest wechat-relay release from github.com/$REPO"
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
+  ARCH="$(uname -m)"
   RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
-  CLI_URL="$(printf '%s' "$RELEASE_JSON" | python3 -c 'import sys,json; assets=json.load(sys.stdin).get("assets",[]); print(next((a["browser_download_url"] for a in assets if a["name"].endswith(".tar.gz")), ""))')"
+  CLI_URL="$(printf '%s' "$RELEASE_JSON" | ARCH="$ARCH" python3 -c 'import os,sys,json; arch=os.environ["ARCH"]; assets=json.load(sys.stdin).get("assets",[]); print(next((a["browser_download_url"] for a in assets if a["name"].endswith(".tar.gz") and arch in a["name"]), ""))')"
+  CLI_SHA_URL="$(printf '%s' "$RELEASE_JSON" | ARCH="$ARCH" python3 -c 'import os,sys,json; arch=os.environ["ARCH"]; assets=json.load(sys.stdin).get("assets",[]); print(next((a["browser_download_url"] for a in assets if a["name"].endswith(".tar.gz.sha256") and arch in a["name"]), ""))')"
   if [[ -z "$CLI_URL" ]]; then
-    echo "error: no macOS tarball found in latest GitHub release" >&2
+    echo "error: no macOS ($ARCH) tarball found in latest GitHub release" >&2
+    exit 1
+  fi
+  if [[ -z "$CLI_SHA_URL" ]]; then
+    echo "error: missing .sha256 checksum asset for macOS ($ARCH) tarball" >&2
     exit 1
   fi
   curl -fsSL "$CLI_URL" -o "$TMP_DIR/wechat-relay.tar.gz"
+  EXPECTED_SHA="$(curl -fsSL "$CLI_SHA_URL" | awk '{print tolower($1); exit}')"
+  ACTUAL_SHA="$(shasum -a 256 "$TMP_DIR/wechat-relay.tar.gz" | awk '{print tolower($1)}')"
+  if [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
+    echo "error: SHA-256 checksum mismatch for wechat-relay.tar.gz (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >&2
+    exit 1
+  fi
   tar -xzf "$TMP_DIR/wechat-relay.tar.gz" -C "$TMP_DIR"
   cp "$TMP_DIR/wechat-relay" "$BIN_PATH"
   chmod +x "$BIN_PATH"

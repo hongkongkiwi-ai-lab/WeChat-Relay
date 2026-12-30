@@ -3,13 +3,14 @@ class WechatRelay < Formula
   homepage "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay"
   url "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay.git", branch: "main"
   version "0.2.0"
+  head "https://github.com/hongkongkiwi-ai-lab/WeChat-Relay.git", branch: "main"
   license "MIT"
 
   depends_on "rust" => :build
   depends_on :macos
 
   def install
-    system "cargo", "build", "--release", "--workspace"
+    system "cargo", "build", "--release", "--workspace", "--locked"
     bin.install "target/release/wechat-relay"
     bin.install "target/release/wechat-mcp"
   end
@@ -29,7 +30,7 @@ class WechatRelay < Formula
       Updates are managed by Homebrew (run `brew upgrade wechat-relay`); `--auto-update` is
       intentionally omitted from the Homebrew service so Homebrew Cellar binaries are not overwritten.
 
-      For VPN-less remote access from iOS/iPadOS/Web over HTTPS:
+      For VPN-less remote access from iOS/iPadOS/Web over HTTPS (stop `brew services` first if port 8765 is in use):
         wechat-relay --bind 0.0.0.0:8765 --tls --token "$(openssl rand -hex 24)"
       Or expose via Cloudflare Tunnel:
         cloudflared tunnel --url http://127.0.0.1:8765
