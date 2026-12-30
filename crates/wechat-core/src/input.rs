@@ -236,10 +236,10 @@ pub fn open_chat_by_name(win: &NativeWindow, chat_name: &str) -> Result<String> 
     // Fast path: check if already open
     let snap = WindowSnapshot::capture(win.clone(), false)?;
     let layout = MainWindowLayout::detect(&snap);
-    if let Some(current) = detect_active_chat_title(&snap, &layout) {
-        if titles_match(&current, target) {
-            return Ok(current);
-        }
+    if let Some(current) = detect_active_chat_title(&snap, &layout)
+        && titles_match(&current, target)
+    {
+        return Ok(current);
     }
 
     // Open sidebar search via Cmd+F

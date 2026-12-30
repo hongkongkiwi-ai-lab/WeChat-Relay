@@ -312,8 +312,14 @@ bool wm_capture_window_rgba(
             task.arguments = @[@"-x", @"-o", @"-l", [NSString stringWithFormat:@"%u", window_id], tmpPath];
             NSError *err = nil;
             if ([task launchAndReturnError:&err]) {
-                [task waitUntilExit];
-                if (task.terminationStatus == 0) {
+                NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+                while (task.isRunning && [deadline timeIntervalSinceNow] > 0) {
+                    [NSThread sleepForTimeInterval:0.05];
+                }
+                if (task.isRunning) {
+                    [task terminate];
+                    [task waitUntilExit];
+                } else if (task.terminationStatus == 0) {
                     NSURL *fileUrl = [NSURL fileURLWithPath:tmpPath];
                     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileUrl, NULL);
                     if (src) {
@@ -374,8 +380,14 @@ bool wm_capture_region_rgba(
             ];
             NSError *err = nil;
             if ([task launchAndReturnError:&err]) {
-                [task waitUntilExit];
-                if (task.terminationStatus == 0) {
+                NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+                while (task.isRunning && [deadline timeIntervalSinceNow] > 0) {
+                    [NSThread sleepForTimeInterval:0.05];
+                }
+                if (task.isRunning) {
+                    [task terminate];
+                    [task waitUntilExit];
+                } else if (task.terminationStatus == 0) {
                     NSURL *fileUrl = [NSURL fileURLWithPath:tmpPath];
                     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileUrl, NULL);
                     if (src) {
@@ -644,25 +656,29 @@ bool wm_post_unicode_text(int32_t pid, uint32_t window_id, const char *utf8_text
             }
             CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
             CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
-            if (down && up) {
-                CGEventSetFlags(down, 0);
-                CGEventSetFlags(up, 0);
-                CGEventKeyboardSetUnicodeString(down, chunk, buf + offset);
-                CGEventKeyboardSetUnicodeString(up, chunk, buf + offset);
-                if (routed && pid > 0) {
-                    if (window_id > 0) {
-                        CGEventSetIntegerValueField(down, (CGEventField)51, (int64_t)window_id);
-                        CGEventSetIntegerValueField(up, (CGEventField)51, (int64_t)window_id);
-                    }
-                    CGEventPostToPid((pid_t)pid, down);
-                    CGEventPostToPid((pid_t)pid, up);
-                } else {
-                    CGEventPost(kCGHIDEventTap, down);
-                    CGEventPost(kCGHIDEventTap, up);
-                }
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                free(buf);
+                return false;
             }
-            if (down) CFRelease(down);
-            if (up) CFRelease(up);
+            CGEventSetFlags(down, 0);
+            CGEventSetFlags(up, 0);
+            CGEventKeyboardSetUnicodeString(down, chunk, buf + offset);
+            CGEventKeyboardSetUnicodeString(up, chunk, buf + offset);
+            if (routed && pid > 0) {
+                if (window_id > 0) {
+                    CGEventSetIntegerValueField(down, (CGEventField)51, (int64_t)window_id);
+                    CGEventSetIntegerValueField(up, (CGEventField)51, (int64_t)window_id);
+                }
+                CGEventPostToPid((pid_t)pid, down);
+                CGEventPostToPid((pid_t)pid, up);
+            } else {
+                CGEventPost(kCGHIDEventTap, down);
+                CGEventPost(kCGHIDEventTap, up);
+            }
+            CFRelease(down);
+            CFRelease(up);
             offset += chunk;
         }
 
@@ -732,9 +748,9 @@ void wm_clipboard_restore(void *snapshot) {
     if (!snapshot) return;
     @autoreleasepool {
         NSArray<NSDictionary<NSPasteboardType, NSData *> *> *saved = CFBridgingRelease(snapshot);
-        if (!saved || saved.count == 0) return;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
+        if (!saved || saved.count == 0) return;
         NSMutableArray<NSPasteboardItem *> *items = [NSMutableArray arrayWithCapacity:saved.count];
         for (NSDictionary<NSPasteboardType, NSData *> *entry in saved) {
             NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
@@ -764,7 +780,9 @@ char *wm_ax_get_window_title(int32_t pid, uint32_t window_id) {
         CFRelease(app);
         if (err != kAXErrorSuccess || !windowsRef) return NULL;
 
-        NSArray *windows = CFBridgingRelease(windowsRef);
+        id windowsObj = CFBridgingRelease(windowsRef);
+        if (![windowsObj isKindOfClass:[NSArray class]]) return NULL;
+        NSArray *windows = (NSArray *)windowsObj;
         char *result = NULL;
         for (id winObj in windows) {
             AXUIElementRef win = (__bridge AXUIElementRef)winObj;
@@ -776,9 +794,11 @@ char *wm_ax_get_window_title(int32_t pid, uint32_t window_id) {
             }
             CFTypeRef titleRef = NULL;
             if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &titleRef) == kAXErrorSuccess && titleRef) {
-                NSString *title = CFBridgingRelease(titleRef);
-                result = wm_strdup_nsstring(title);
-                break;
+                id titleObj = CFBridgingRelease(titleRef);
+                if ([titleObj isKindOfClass:[NSString class]]) {
+                    result = wm_strdup_nsstring((NSString *)titleObj);
+                    break;
+                }
             }
         }
         return result;

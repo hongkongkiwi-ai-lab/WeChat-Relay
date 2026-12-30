@@ -60,10 +60,10 @@ pub fn find_wechat_instances(filter_pid: Option<i32>) -> Vec<WeChatInstance> {
         if w.bounds.width < 240.0 || w.bounds.height < 320.0 {
             continue;
         }
-        if w.title.is_empty() {
-            if let Some(ax_title) = ffi::ax_get_window_title(w.pid, w.window_id) {
-                w.title = ax_title;
-            }
+        if w.title.is_empty()
+            && let Some(ax_title) = ffi::ax_get_window_title(w.pid, w.window_id)
+        {
+            w.title = ax_title;
         }
         if is_excluded_window_title(&w.title) {
             continue;
@@ -297,6 +297,9 @@ impl WindowSnapshot {
     }
 
     pub fn pixel_at_logical(&self, lx: f64, ly: f64) -> [u8; 4] {
+        if self.img_width == 0 || self.img_height == 0 {
+            return [0, 0, 0, 255];
+        }
         let px = ((lx * self.scale_x).round() as i64).clamp(0, (self.img_width as i64) - 1) as u32;
         let py = ((ly * self.scale_y).round() as i64).clamp(0, (self.img_height as i64) - 1) as u32;
         let idx = ((py as usize) * (self.img_width as usize) + (px as usize)) * 4;
@@ -322,6 +325,18 @@ impl WindowSnapshot {
     }
 
     pub fn crop_rgba_logical(&self, rect: Rect) -> (Vec<u8>, u32, u32) {
+        if self.img_width == 0 || self.img_height == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let Some(expected_len) = (self.img_width as usize)
+            .checked_mul(self.img_height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return (Vec::new(), 0, 0);
+        };
+        if self.rgba.len() < expected_len {
+            return (Vec::new(), 0, 0);
+        }
         let x0 = ((rect.x * self.scale_x).floor() as i64).clamp(0, self.img_width as i64) as u32;
         let y0 = ((rect.y * self.scale_y).floor() as i64).clamp(0, self.img_height as i64) as u32;
         let x1 = ((rect.right() * self.scale_x).ceil() as i64)
@@ -349,15 +364,23 @@ impl WindowSnapshot {
 
     /// Run Apple Vision OCR on a logical sub-rectangle and return boxes in window-local logical coords.
     pub fn ocr_rect(&self, rect: Rect) -> Vec<OcrTextBox> {
+        if self.scale_x <= 0.0 || self.scale_y <= 0.0 {
+            return Vec::new();
+        }
         let clamped = rect.clamp(self.logical_width(), self.logical_height());
+        let x0 = ((clamped.x * self.scale_x).floor() as i64).clamp(0, self.img_width as i64) as u32;
+        let y0 =
+            ((clamped.y * self.scale_y).floor() as i64).clamp(0, self.img_height as i64) as u32;
         let (crop, cw, ch) = self.crop_rgba_logical(clamped);
         if cw == 0 || ch == 0 {
             return Vec::new();
         }
+        let origin_x = (x0 as f64) / self.scale_x;
+        let origin_y = (y0 as f64) / self.scale_y;
         let mut boxes = ffi::ocr_rgba(&crop, cw, ch);
         for b in &mut boxes {
-            b.rect.x = clamped.x + b.rect.x / self.scale_x;
-            b.rect.y = clamped.y + b.rect.y / self.scale_y;
+            b.rect.x = origin_x + b.rect.x / self.scale_x;
+            b.rect.y = origin_y + b.rect.y / self.scale_y;
             b.rect.width /= self.scale_x;
             b.rect.height /= self.scale_y;
         }
@@ -487,10 +510,10 @@ fn detect_sidebar_divider(snap: &WindowSnapshot, rail_w: f64, w: f64) -> Option<
                 edge_hits += 1;
                 total_diff += diff_l + diff_r + diff_lr;
             }
-            if let Some(pm) = prev_mid {
-                if color_dist(pm, p_mid) < 12.0 {
-                    mid_consistency += 1;
-                }
+            if let Some(pm) = prev_mid
+                && color_dist(pm, p_mid) < 12.0
+            {
+                mid_consistency += 1;
             }
             prev_mid = Some(p_mid);
         }
@@ -608,13 +631,13 @@ pub fn parse_sidebar_chats(snap: &WindowSnapshot, layout: &MainWindowLayout) -> 
     let mut rows: Vec<(f64, Vec<OcrTextBox>)> = Vec::new();
     for b in boxes {
         let cy = b.rect.y + b.rect.height / 2.0;
-        if let Some(last) = rows.last_mut() {
-            if (cy - last.0).abs() < 36.0 {
-                let n = last.1.len() as f64;
-                last.0 = (last.0 * n + cy) / (n + 1.0);
-                last.1.push(b);
-                continue;
-            }
+        if let Some(last) = rows.last_mut()
+            && (cy - last.0).abs() < 36.0
+        {
+            let n = last.1.len() as f64;
+            last.0 = (last.0 * n + cy) / (n + 1.0);
+            last.1.push(b);
+            continue;
         }
         rows.push((cy, vec![b]));
     }
@@ -814,11 +837,11 @@ pub fn parse_chat_messages(snap: &WindowSnapshot, layout: &MainWindowLayout) -> 
 
         let mut is_voice = None;
         let mut voice_duration = None;
-        if let Some(caps) = voice_re.captures(&txt) {
-            if let Ok(sec) = caps[1].parse::<u32>() {
-                is_voice = Some(true);
-                voice_duration = Some(sec);
-            }
+        if let Some(caps) = voice_re.captures(&txt)
+            && let Ok(sec) = caps[1].parse::<u32>()
+        {
+            is_voice = Some(true);
+            voice_duration = Some(sec);
         }
 
         let vertical_gap = prev_bottom_y
@@ -840,13 +863,15 @@ pub fn parse_chat_messages(snap: &WindowSnapshot, layout: &MainWindowLayout) -> 
                 false
             };
 
-        if merge && txt.len() < 120 && messages.last().map(|m| m.text.len()).unwrap_or(0) < 400 {
-            if let Some(prev) = messages.last_mut() {
-                prev.text.push('\n');
-                prev.text.push_str(&txt);
-                prev_bottom_y = Some(b.rect.bottom());
-                continue;
-            }
+        if merge
+            && txt.len() < 120
+            && messages.last().map(|m| m.text.len()).unwrap_or(0) < 400
+            && let Some(prev) = messages.last_mut()
+        {
+            prev.text.push('\n');
+            prev.text.push_str(&txt);
+            prev_bottom_y = Some(b.rect.bottom());
+            continue;
         }
 
         let msg_type = classify_message_type(&txt, is_voice).to_string();
@@ -1013,14 +1038,13 @@ fn save_cropped_avatar(snap: &WindowSnapshot, rect: Rect, name: &str, unread: bo
         if unread {
             return;
         }
-        if let Ok(modified) = meta.modified() {
-            if SystemTime::now()
+        if let Ok(modified) = meta.modified()
+            && SystemTime::now()
                 .duration_since(modified)
                 .unwrap_or(Duration::MAX)
                 < Duration::from_secs(60)
-            {
-                return;
-            }
+        {
+            return;
         }
     }
 
@@ -1089,5 +1113,31 @@ mod tests {
         assert_eq!(classify_message_type("[转账] ¥100", None), "transfer");
         assert_eq!(classify_message_type("[文件] report.pdf", None), "file");
         assert_eq!(classify_message_type("https://example.com", None), "link");
+    }
+
+    #[test]
+    fn zero_dimension_snapshot_does_not_panic() {
+        let snap = WindowSnapshot {
+            window: NativeWindow {
+                pid: 1,
+                window_id: 1,
+                layer: 0,
+                bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+                is_on_screen: true,
+                title: String::new(),
+                owner_name: String::new(),
+            },
+            rgba: Vec::new(),
+            img_width: 0,
+            img_height: 0,
+            scale_x: 0.0,
+            scale_y: 0.0,
+        };
+        assert_eq!(snap.pixel_at_logical(10.0, 10.0), [0, 0, 0, 255]);
+        assert_eq!(
+            snap.crop_rgba_logical(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            (Vec::new(), 0, 0)
+        );
+        assert!(snap.ocr_rect(Rect::new(0.0, 0.0, 10.0, 10.0)).is_empty());
     }
 }

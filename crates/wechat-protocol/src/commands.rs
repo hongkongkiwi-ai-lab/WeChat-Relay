@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Unified command enum for all 29 WeChat tools across Core, Relay, MCP, and Desktop.
+/// Unified command enum for all 32 live WeChat operations across Core, Relay, MCP, and Desktop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
 pub enum WeChatCommand {
@@ -417,20 +417,17 @@ impl WeChatCommand {
             self,
             Self::WechatStatus { .. }
                 | Self::ListWechatInstances {}
-                | Self::GetLoginQr { .. }
                 | Self::ListRecentChats { .. }
                 | Self::PollUnreadUpdates { .. }
                 | Self::FetchMessagesByChat { .. }
                 | Self::SearchChatMessages { .. }
                 | Self::SearchChatHistory { .. }
-                | Self::DownloadChatMedia { .. }
                 | Self::ReadChatLink { .. }
                 | Self::GetChatInfo { .. }
                 | Self::ListContacts { .. }
                 | Self::ListFriendRequests { .. }
                 | Self::ReadMoments { .. }
                 | Self::ListFavorites { .. }
-                | Self::TranscribeVoice { .. }
         )
     }
 

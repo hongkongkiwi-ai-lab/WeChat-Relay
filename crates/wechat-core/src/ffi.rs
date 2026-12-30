@@ -319,8 +319,16 @@ pub fn capture_region_rgba(
 pub fn ocr_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<OcrTextBox> {
     #[cfg(target_os = "macos")]
     unsafe {
-        let expected = (width as usize) * (height as usize) * 4;
-        if rgba.len() < expected || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Vec::new();
+        };
+        if rgba.len() < expected {
             return Vec::new();
         }
         let mut ptr_boxes: *mut WmOcrBox = ptr::null_mut();
