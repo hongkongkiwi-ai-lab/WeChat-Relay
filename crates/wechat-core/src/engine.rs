@@ -37,7 +37,7 @@ impl WeChatEngine {
         }
     }
 
-    /// Execute any of the 29 `WeChatCommand` operations under the FIFO GUI lock.
+    /// Execute any of the 32 `WeChatCommand` operations under the FIFO GUI lock.
     pub fn execute(&self, cmd: WeChatCommand) -> ToolResponse {
         match self.execute_inner(cmd) {
             Ok(resp) => resp,
@@ -376,20 +376,20 @@ impl WeChatEngine {
         };
         if screen_recording_granted {
             for (idx, inst) in instances.iter_mut().enumerate() {
-                if let Ok(win) = find_main_window(Some(inst.pid)) {
-                    if let Ok(snap) = WindowSnapshot::capture(win, false) {
-                        if idx == 0 {
-                            dark_mode = Some(snap.is_dark_mode());
-                            if login_state.is_none() {
-                                login_state = Some(crate::vision::detect_login_state(&snap));
-                            }
+                if let Ok(win) = find_main_window(Some(inst.pid))
+                    && let Ok(snap) = WindowSnapshot::capture(win, false)
+                {
+                    if idx == 0 {
+                        dark_mode = Some(snap.is_dark_mode());
+                        if login_state.is_none() {
+                            login_state = Some(crate::vision::detect_login_state(&snap));
                         }
-                        let layout = MainWindowLayout::detect(&snap);
-                        let title = detect_active_chat_title(&snap, &layout);
-                        inst.active_chat = title.clone();
-                        if idx == 0 {
-                            active_chat = title;
-                        }
+                    }
+                    let layout = MainWindowLayout::detect(&snap);
+                    let title = detect_active_chat_title(&snap, &layout);
+                    inst.active_chat = title.clone();
+                    if idx == 0 {
+                        active_chat = title;
                     }
                 }
             }
@@ -502,7 +502,10 @@ impl WeChatEngine {
         let layout = MainWindowLayout::detect(&snap);
         let chats = parse_sidebar_chats(&snap, &layout);
 
-        let mut all_baselines = self.unread_baseline.lock().unwrap();
+        let mut all_baselines = self
+            .unread_baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let baseline = all_baselines.entry(resolved_pid).or_default();
         if reset_baseline {
             baseline.clear();
@@ -638,10 +641,11 @@ impl WeChatEngine {
         if current.is_empty() {
             return Ok(None);
         }
-        if let Some(exp) = expected_chat {
-            if !exp.trim().is_empty() && !crate::input::titles_match(&current, exp) {
-                return Ok(None);
-            }
+        if let Some(exp) = expected_chat
+            && !exp.trim().is_empty()
+            && !crate::input::titles_match(&current, exp)
+        {
+            return Ok(None);
         }
         let mut msgs = parse_chat_messages(&snap, &layout);
         if limit > 0 && msgs.len() > limit {
@@ -733,6 +737,7 @@ impl WeChatEngine {
         })))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search_chat_history(
         &self,
         chat_name: &str,
@@ -758,19 +763,20 @@ impl WeChatEngine {
         let mut last_time: Option<String> = None;
         let mut matched: Vec<SearchHit> = Vec::new();
         for m in msgs {
-            if let Some(ref t) = m.time {
-                if !t.trim().is_empty() {
-                    last_time = Some(t.clone());
-                }
+            if let Some(ref t) = m.time
+                && !t.trim().is_empty()
+            {
+                last_time = Some(t.clone());
             }
             let effective_time = m.time.as_deref().or(last_time.as_deref());
             if !message_matches_date_range(effective_time, date_from, date_to, today) {
                 continue;
             }
-            if let Some(ref ql) = q_lower {
-                if !ql.is_empty() && !m.text.to_lowercase().contains(ql) {
-                    continue;
-                }
+            if let Some(ref ql) = q_lower
+                && !ql.is_empty()
+                && !m.text.to_lowercase().contains(ql)
+            {
+                continue;
             }
             if category != "all" {
                 let mt = m.msg_type.as_deref().unwrap_or("text");
@@ -850,15 +856,27 @@ impl WeChatEngine {
 
         // Optional quote-reply: right-click the matched bubble and pick "Quote" / "引用"
         let mut quoted = false;
-        if let Some(q_text) = quote_message {
-            if let Some(target_rect) =
+        if let Some(q_text) = quote_message
+            && let Some(target_rect) =
                 find_ocr_target(&snap, layout.message_area_rect, q_text, quote_occurrence)
-            {
-                let (bx, by) = target_rect.center();
-                right_click_local(&win, bx, by)?;
-                sleep_ms(220);
-                let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
-                if let Some(q_item) = find_ocr_target(
+        {
+            let (bx, by) = target_rect.center();
+            right_click_local(&win, bx, by)?;
+            sleep_ms(220);
+            let menu_snap = WindowSnapshot::capture_with_popups(win.clone(), false)?;
+            if let Some(q_item) = find_ocr_target(
+                &menu_snap,
+                Rect::new(
+                    0.0,
+                    0.0,
+                    menu_snap.logical_width(),
+                    menu_snap.logical_height(),
+                ),
+                "Quote",
+                1,
+            )
+            .or_else(|| {
+                find_ocr_target(
                     &menu_snap,
                     Rect::new(
                         0.0,
@@ -866,29 +884,16 @@ impl WeChatEngine {
                         menu_snap.logical_width(),
                         menu_snap.logical_height(),
                     ),
-                    "Quote",
+                    "引用",
                     1,
                 )
-                .or_else(|| {
-                    find_ocr_target(
-                        &menu_snap,
-                        Rect::new(
-                            0.0,
-                            0.0,
-                            menu_snap.logical_width(),
-                            menu_snap.logical_height(),
-                        ),
-                        "引用",
-                        1,
-                    )
-                }) {
-                    let (qx, qy) = q_item.center();
-                    click_local(&win, qx, qy)?;
-                    sleep_ms(120);
-                    quoted = true;
-                } else {
-                    press_key(&win, KEY_ESCAPE, 0)?;
-                }
+            }) {
+                let (qx, qy) = q_item.center();
+                click_local(&win, qx, qy)?;
+                sleep_ms(120);
+                quoted = true;
+            } else {
+                press_key(&win, KEY_ESCAPE, 0)?;
             }
         }
 
@@ -1309,12 +1314,13 @@ impl WeChatEngine {
             let (crop_rgba, w, h) = snap.crop_rgba_logical(target_rect);
             cw = w;
             ch = h;
-            if cw > 0 && ch > 0 {
-                if let Some(img) = image::RgbaImage::from_raw(cw, ch, crop_rgba) {
-                    img.save(&file_path).map_err(|e| {
-                        WeChatError::new("io_error", format!("Failed to save media PNG: {}", e))
-                    })?;
-                }
+            if cw > 0
+                && ch > 0
+                && let Some(img) = image::RgbaImage::from_raw(cw, ch, crop_rgba)
+            {
+                img.save(&file_path).map_err(|e| {
+                    WeChatError::new("io_error", format!("Failed to save media PNG: {}", e))
+                })?;
             }
         } else if let Ok(dim) = image::image_dimensions(&file_path) {
             cw = dim.0;
@@ -1404,14 +1410,14 @@ impl WeChatEngine {
         }
 
         let primary_url = urls.first().cloned();
+        // Release the FIFO GUI lock before performing potentially blocking network I/O.
+        drop(_guard);
         let mut content: Option<String> = None;
         let mut content_error: Option<String> = None;
-        if include_content {
-            if let Some(ref url) = primary_url {
-                match fetch_public_webpage_text(url) {
-                    Ok(text) => content = Some(text),
-                    Err(e) => content_error = Some(e),
-                }
+        if include_content && let Some(ref url) = primary_url {
+            match fetch_public_webpage_text(url) {
+                Ok(text) => content = Some(text),
+                Err(e) => content_error = Some(e),
             }
         }
         Ok(ToolResponse::ok_value(json!({
@@ -1599,33 +1605,31 @@ impl WeChatEngine {
         );
 
         let mut edited_fields = Vec::new();
-        if let Some(rem) = remark {
-            if let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "Remark", 1)
+        if let Some(rem) = remark
+            && let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "Remark", 1)
                 .or_else(|| find_ocr_target(&drawer_snap, drawer_rect, "备注", 1))
-            {
-                click_local(&win, target.right() + 24.0, target.y + target.height / 2.0)?;
-                sleep_ms(140);
-                press_key(&win, KEY_A, FLAG_COMMAND)?;
-                press_key(&win, KEY_BACKSPACE, 0)?;
-                type_text(&win, rem)?;
-                press_key(&win, KEY_RETURN, 0)?;
-                sleep_ms(160);
-                edited_fields.push("remark");
-            }
+        {
+            click_local(&win, target.right() + 24.0, target.y + target.height / 2.0)?;
+            sleep_ms(140);
+            press_key(&win, KEY_A, FLAG_COMMAND)?;
+            press_key(&win, KEY_BACKSPACE, 0)?;
+            type_text(&win, rem)?;
+            press_key(&win, KEY_RETURN, 0)?;
+            sleep_ms(160);
+            edited_fields.push("remark");
         }
-        if let Some(desc) = description {
-            if let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "Description", 1)
+        if let Some(desc) = description
+            && let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "Description", 1)
                 .or_else(|| find_ocr_target(&drawer_snap, drawer_rect, "描述", 1))
-            {
-                click_local(&win, target.right() + 24.0, target.y + target.height / 2.0)?;
-                sleep_ms(140);
-                press_key(&win, KEY_A, FLAG_COMMAND)?;
-                press_key(&win, KEY_BACKSPACE, 0)?;
-                type_text(&win, desc)?;
-                press_key(&win, KEY_RETURN, 0)?;
-                sleep_ms(160);
-                edited_fields.push("description");
-            }
+        {
+            click_local(&win, target.right() + 24.0, target.y + target.height / 2.0)?;
+            sleep_ms(140);
+            press_key(&win, KEY_A, FLAG_COMMAND)?;
+            press_key(&win, KEY_BACKSPACE, 0)?;
+            type_text(&win, desc)?;
+            press_key(&win, KEY_RETURN, 0)?;
+            sleep_ms(160);
+            edited_fields.push("description");
         }
 
         let _ = press_key(&win, KEY_ESCAPE, 0);
@@ -1672,33 +1676,31 @@ impl WeChatEngine {
         );
 
         let mut edited_fields = Vec::new();
-        if let Some(grem) = group_remark {
-            if let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "Remark", 1)
+        if let Some(grem) = group_remark
+            && let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "Remark", 1)
                 .or_else(|| find_ocr_target(&drawer_snap, drawer_rect, "备注", 1))
-            {
-                click_local(&win, target.x + 20.0, target.bottom() + 14.0)?;
-                sleep_ms(140);
-                press_key(&win, KEY_A, FLAG_COMMAND)?;
-                press_key(&win, KEY_BACKSPACE, 0)?;
-                type_text(&win, grem)?;
-                press_key(&win, KEY_RETURN, 0)?;
-                sleep_ms(160);
-                edited_fields.push("group_remark");
-            }
+        {
+            click_local(&win, target.x + 20.0, target.bottom() + 14.0)?;
+            sleep_ms(140);
+            press_key(&win, KEY_A, FLAG_COMMAND)?;
+            press_key(&win, KEY_BACKSPACE, 0)?;
+            type_text(&win, grem)?;
+            press_key(&win, KEY_RETURN, 0)?;
+            sleep_ms(160);
+            edited_fields.push("group_remark");
         }
-        if let Some(alias) = my_alias_in_group {
-            if let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "My Alias", 1)
+        if let Some(alias) = my_alias_in_group
+            && let Some(target) = find_ocr_target(&drawer_snap, drawer_rect, "My Alias", 1)
                 .or_else(|| find_ocr_target(&drawer_snap, drawer_rect, "我在本群的昵称", 1))
-            {
-                click_local(&win, target.x + 20.0, target.bottom() + 14.0)?;
-                sleep_ms(140);
-                press_key(&win, KEY_A, FLAG_COMMAND)?;
-                press_key(&win, KEY_BACKSPACE, 0)?;
-                type_text(&win, alias)?;
-                press_key(&win, KEY_RETURN, 0)?;
-                sleep_ms(160);
-                edited_fields.push("my_alias_in_group");
-            }
+        {
+            click_local(&win, target.x + 20.0, target.bottom() + 14.0)?;
+            sleep_ms(140);
+            press_key(&win, KEY_A, FLAG_COMMAND)?;
+            press_key(&win, KEY_BACKSPACE, 0)?;
+            type_text(&win, alias)?;
+            press_key(&win, KEY_RETURN, 0)?;
+            sleep_ms(160);
+            edited_fields.push("my_alias_in_group");
         }
 
         let _ = press_key(&win, KEY_ESCAPE, 0);
@@ -1881,52 +1883,49 @@ impl WeChatEngine {
                 }
             }
             "rename_group" => {
-                if let Some(name) = new_name {
-                    if let Some(lbl) = find_ocr_target(&drawer_snap, drawer_rect, "Group Name", 1)
+                if let Some(name) = new_name
+                    && let Some(lbl) = find_ocr_target(&drawer_snap, drawer_rect, "Group Name", 1)
                         .or_else(|| find_ocr_target(&drawer_snap, drawer_rect, "群聊名称", 1))
-                    {
-                        click_local(&win, lbl.x + 20.0, lbl.bottom() + 14.0)?;
-                        sleep_ms(160);
-                        press_key(&win, KEY_A, FLAG_COMMAND)?;
-                        press_key(&win, KEY_BACKSPACE, 0)?;
-                        type_text(&win, name)?;
-                        press_key(&win, KEY_RETURN, 0)?;
-                        applied = true;
-                    }
+                {
+                    click_local(&win, lbl.x + 20.0, lbl.bottom() + 14.0)?;
+                    sleep_ms(160);
+                    press_key(&win, KEY_A, FLAG_COMMAND)?;
+                    press_key(&win, KEY_BACKSPACE, 0)?;
+                    type_text(&win, name)?;
+                    press_key(&win, KEY_RETURN, 0)?;
+                    applied = true;
                 }
             }
             "edit_notice" => {
-                if let Some(text) = notice {
-                    if let Some(lbl) = find_ocr_target(&drawer_snap, drawer_rect, "Group Notice", 1)
+                if let Some(text) = notice
+                    && let Some(lbl) = find_ocr_target(&drawer_snap, drawer_rect, "Group Notice", 1)
                         .or_else(|| find_ocr_target(&drawer_snap, drawer_rect, "群公告", 1))
+                {
+                    let (lx, ly) = lbl.center();
+                    click_local(&win, lx, ly)?;
+                    sleep_ms(260);
+                    press_key(&win, KEY_A, FLAG_COMMAND)?;
+                    press_key(&win, KEY_BACKSPACE, 0)?;
+                    paste_text(&win, text)?;
+                    sleep_ms(180);
+                    // Click Done/Publish button so the notice is saved instead of discarded by Escape
+                    if let Ok(notice_snap) = WindowSnapshot::capture_with_popups(win.clone(), false)
                     {
-                        let (lx, ly) = lbl.center();
-                        click_local(&win, lx, ly)?;
-                        sleep_ms(260);
-                        press_key(&win, KEY_A, FLAG_COMMAND)?;
-                        press_key(&win, KEY_BACKSPACE, 0)?;
-                        paste_text(&win, text)?;
-                        sleep_ms(180);
-                        // Click Done/Publish button so the notice is saved instead of discarded by Escape
-                        if let Ok(notice_snap) =
-                            WindowSnapshot::capture_with_popups(win.clone(), false)
+                        let full = Rect::new(
+                            0.0,
+                            0.0,
+                            notice_snap.logical_width(),
+                            notice_snap.logical_height(),
+                        );
+                        if let Some(btn) = find_ocr_target(&notice_snap, full, "Done", 1)
+                            .or_else(|| find_ocr_target(&notice_snap, full, "Publish", 1))
+                            .or_else(|| find_ocr_target(&notice_snap, full, "完成", 1))
+                            .or_else(|| find_ocr_target(&notice_snap, full, "发布", 1))
                         {
-                            let full = Rect::new(
-                                0.0,
-                                0.0,
-                                notice_snap.logical_width(),
-                                notice_snap.logical_height(),
-                            );
-                            if let Some(btn) = find_ocr_target(&notice_snap, full, "Done", 1)
-                                .or_else(|| find_ocr_target(&notice_snap, full, "Publish", 1))
-                                .or_else(|| find_ocr_target(&notice_snap, full, "完成", 1))
-                                .or_else(|| find_ocr_target(&notice_snap, full, "发布", 1))
-                            {
-                                let _ = click_local(&win, btn.center().0, btn.center().1);
-                                sleep_ms(220);
-                                let _ = press_key(&win, KEY_RETURN, 0);
-                                applied = true;
-                            }
+                            let _ = click_local(&win, btn.center().0, btn.center().1);
+                            sleep_ms(220);
+                            let _ = press_key(&win, KEY_RETURN, 0);
+                            applied = true;
                         }
                     }
                 }
@@ -2400,34 +2399,34 @@ impl WeChatEngine {
         if let Ok(m_snap) = WindowSnapshot::capture(moments_win.clone(), false) {
             let full = Rect::new(0.0, 0.0, m_snap.logical_width(), m_snap.logical_height());
             let needle = query.or(author).unwrap_or("");
-            if !needle.is_empty() {
-                if let Some(target) = find_ocr_target(&m_snap, full, needle, 1) {
-                    click_local(
-                        &moments_win,
-                        m_snap.logical_width() - 36.0,
-                        target.bottom() + 18.0,
-                    )?;
-                    sleep_ms(220);
-                    if let Ok(pop_snap) = WindowSnapshot::capture(moments_win.clone(), false) {
-                        let lbl = if action == "like" || action == "unlike" {
-                            ("Like", "赞")
-                        } else {
-                            ("Comment", "评论")
-                        };
-                        if let Some(btn) = find_ocr_target(&pop_snap, full, lbl.0, 1)
-                            .or_else(|| find_ocr_target(&pop_snap, full, lbl.1, 1))
+            if !needle.is_empty()
+                && let Some(target) = find_ocr_target(&m_snap, full, needle, 1)
+            {
+                click_local(
+                    &moments_win,
+                    m_snap.logical_width() - 36.0,
+                    target.bottom() + 18.0,
+                )?;
+                sleep_ms(220);
+                if let Ok(pop_snap) = WindowSnapshot::capture(moments_win.clone(), false) {
+                    let lbl = if action == "like" || action == "unlike" {
+                        ("Like", "赞")
+                    } else {
+                        ("Comment", "评论")
+                    };
+                    if let Some(btn) = find_ocr_target(&pop_snap, full, lbl.0, 1)
+                        .or_else(|| find_ocr_target(&pop_snap, full, lbl.1, 1))
+                    {
+                        click_local(&moments_win, btn.center().0, btn.center().1)?;
+                        sleep_ms(180);
+                        if let Some(ct) = comment_text
+                            && (action == "comment" || action == "reply_comment")
                         {
-                            click_local(&moments_win, btn.center().0, btn.center().1)?;
-                            sleep_ms(180);
-                            if let Some(ct) = comment_text {
-                                if action == "comment" || action == "reply_comment" {
-                                    paste_text(&moments_win, ct)?;
-                                    sleep_ms(100);
-                                    press_key(&moments_win, KEY_RETURN, 0)?;
-                                }
-                            }
-                            applied = true;
+                            paste_text(&moments_win, ct)?;
+                            sleep_ms(100);
+                            press_key(&moments_win, KEY_RETURN, 0)?;
                         }
+                        applied = true;
                     }
                 }
             }
@@ -2879,10 +2878,10 @@ fn detect_visual_media_bubble(
             }
         }
     }
-    if let Some(b) = cur {
-        if b.3.saturating_sub(b.1) >= min_band_h {
-            bands.push(b);
-        }
+    if let Some(b) = cur
+        && b.3.saturating_sub(b.1) >= min_band_h
+    {
+        bands.push(b);
     }
 
     if bands.is_empty() {
@@ -2959,13 +2958,12 @@ fn extract_inline_or_next(lines: &[String], idx: usize, labels: &[&str]) -> Opti
             if !trimmed.is_empty() && !is_drawer_placeholder(trimmed) {
                 return Some(trimmed.to_string());
             }
-            if let Some(next) = lines.get(idx + 1).map(|s| s.trim()) {
-                if !next.is_empty()
-                    && !is_drawer_section_label(next)
-                    && !is_drawer_placeholder(next)
-                {
-                    return Some(next.to_string());
-                }
+            if let Some(next) = lines.get(idx + 1).map(|s| s.trim())
+                && !next.is_empty()
+                && !is_drawer_section_label(next)
+                && !is_drawer_placeholder(next)
+            {
+                return Some(next.to_string());
             }
         }
     }
@@ -2987,13 +2985,12 @@ fn parse_chat_info_drawer_lines(opened: &str, lines: &[String]) -> ChatInfo {
                 member_count = Some(c);
                 break;
             }
-            if let Some(caps) = re.captures(l) {
-                if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
-                    if let Ok(n) = m.as_str().parse::<u32>() {
-                        member_count = Some(n);
-                        break;
-                    }
-                }
+            if let Some(caps) = re.captures(l)
+                && let Some(m) = caps.get(1).or_else(|| caps.get(2))
+                && let Ok(n) = m.as_str().parse::<u32>()
+            {
+                member_count = Some(n);
+                break;
             }
         }
     }
@@ -3172,15 +3169,15 @@ fn message_matches_date_range(
     let Some(msg_date) = msg_time.and_then(|t| parse_wechat_msg_date(t, today)) else {
         return false;
     };
-    if let Some(f) = from {
-        if msg_date < f {
-            return false;
-        }
+    if let Some(f) = from
+        && msg_date < f
+    {
+        return false;
     }
-    if let Some(t) = to {
-        if msg_date > t {
-            return false;
-        }
+    if let Some(t) = to
+        && msg_date > t
+    {
+        return false;
     }
     true
 }
@@ -3188,7 +3185,7 @@ fn message_matches_date_range(
 fn is_private_or_special_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -3196,6 +3193,8 @@ fn is_private_or_special_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.is_unspecified()
                 || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+                || (a == 192 && b == 0 && c == 0) // IETF Protocol Assignments 192.0.0.0/24
+                || (a == 198 && (b == 18 || b == 19)) // Benchmarking 198.18.0.0/15
                 || a == 0
                 || a >= 224
         }
@@ -3203,12 +3202,26 @@ fn is_private_or_special_ip(ip: std::net::IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private_or_special_ip(std::net::IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
+            if let Some(v4) = v6.to_ipv4() {
+                return is_private_or_special_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || is_nat64
+                || is_discard
                 || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
                 || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link local
+                || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
         }
     }
 }
@@ -3231,10 +3244,16 @@ fn validate_public_http_url(raw: &str) -> std::result::Result<(String, u16), Str
             return Err("Invalid IPv6 host.".to_string());
         };
         let h = &authority[1..end];
-        let p = authority[end + 1..]
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(default_port);
+        let suffix = &authority[end + 1..];
+        let p = if suffix.is_empty() {
+            default_port
+        } else if let Some(port_str) = suffix.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| "Invalid port in IPv6 URL.".to_string())?
+        } else {
+            return Err("Invalid suffix after IPv6 host.".to_string());
+        };
         (h.to_string(), p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
         let p = p_str
@@ -3254,10 +3273,10 @@ fn validate_public_http_url(raw: &str) -> std::result::Result<(String, u16), Str
     {
         return Err(format!("Blocked private/local host '{}'.", host));
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if is_private_or_special_ip(ip) {
-            return Err(format!("Blocked private/special IP '{}'.", ip));
-        }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_private_or_special_ip(ip)
+    {
+        return Err(format!("Blocked private/special IP '{}'.", ip));
     }
     Ok((host, port))
 }
@@ -3314,6 +3333,7 @@ fn fetch_public_webpage_text(url: &str) -> std::result::Result<String, String> {
     let output = std::process::Command::new("/usr/bin/curl")
         .args([
             "-sS",
+            "-g",
             "--proto",
             "=http,https",
             "--max-redirs",
@@ -3328,6 +3348,7 @@ fn fetch_public_webpage_text(url: &str) -> std::result::Result<String, String> {
             &resolve_arg,
             "-A",
             "WeChat-MCP/1.0",
+            "--",
             url,
         ])
         .output()
@@ -3434,6 +3455,15 @@ mod tests {
         assert!(validate_public_http_url("http://127.0.0.1/admin").is_err());
         assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_public_http_url("http://10.0.0.1/").is_err());
+        assert!(validate_public_http_url("http://0.1.2.3/").is_err());
+        assert!(validate_public_http_url("http://192.0.0.1/").is_err());
+        assert!(validate_public_http_url("http://198.18.0.1/").is_err());
+        assert!(validate_public_http_url("http://[::127.0.0.1]/").is_err());
+        assert!(validate_public_http_url("http://[64:ff9b::127.0.0.1]/").is_err());
+        assert!(validate_public_http_url("http://[fec0::1]/").is_err());
+        assert!(validate_public_http_url("http://[100::1]/").is_err());
+        assert!(validate_public_http_url("http://[::1]:99999/").is_err());
+        assert!(validate_public_http_url("http://[2001:4860:4860::8888]junk/").is_err());
         assert!(validate_public_http_url("http://localhost:8765/health").is_err());
         assert!(validate_public_http_url("file:///etc/passwd").is_err());
         assert!(validate_public_http_url("https://example.com/article").is_ok());

@@ -30,7 +30,7 @@ pub fn negotiate_mcp_protocol_version(requested: Option<&str>) -> &'static str {
     "2025-03-26"
 }
 
-/// Complete MCP tool catalog (31 live GUI tools + 3 instant SQLite cache tools = 34 tools).
+/// Complete MCP tool catalog (32 live GUI tools + 3 instant SQLite cache tools = 35 tools).
 pub fn all_mcp_tools() -> Vec<Value> {
     vec![
         // ── Diagnostics & Multi-Instance ──
@@ -62,7 +62,7 @@ pub fn all_mcp_tools() -> Vec<Value> {
                     "pid": { "type": "integer", "description": "Optional WeChat process PID." }
                 }
             }),
-            true,
+            false,
             false,
         ),
         // ── Inbox, Reading & Polling ──
@@ -244,7 +244,7 @@ pub fn all_mcp_tools() -> Vec<Value> {
                     "pid": { "type": "integer" }
                 }
             }),
-            true,
+            false,
             false,
         ),
         tool(
@@ -849,14 +849,14 @@ pub fn build_mcp_tool_result(tool_resp: &crate::ToolResponse) -> Value {
     let text = serde_json::to_string_pretty(tool_resp).unwrap_or_default();
     let mut content = vec![json!({ "type": "text", "text": text })];
 
-    if tool_resp.ok {
-        if let Some((mime, b64)) = extract_inline_image(&tool_resp.fields) {
-            content.push(json!({
-                "type": "image",
-                "data": b64,
-                "mimeType": mime
-            }));
-        }
+    if tool_resp.ok
+        && let Some((mime, b64)) = extract_inline_image(&tool_resp.fields)
+    {
+        content.push(json!({
+            "type": "image",
+            "data": b64,
+            "mimeType": mime
+        }));
     }
 
     let mut result = json!({
@@ -875,12 +875,13 @@ pub fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -899,13 +900,31 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn extract_inline_image(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, String)> {
     const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-    let candidate_keys = [
-        "file_path",
-        "saved_path",
-        "path",
-        "image_path",
-        "local_path",
-    ];
+    const MAX_INLINE_BASE64_LEN: usize = (MAX_INLINE_IMAGE_BYTES as usize).div_ceil(3) * 4;
+
+    // 1. Direct base64 image payloads (e.g. `get_login_qr`).
+    if let Some(b64) = fields.get("image_base64").and_then(|v| v.as_str())
+        && !b64.is_empty()
+        && b64.len() <= MAX_INLINE_BASE64_LEN
+    {
+        let mime = match fields
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("image/png")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "image/png" => "image/png",
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/gif" => "image/gif",
+            "image/webp" => "image/webp",
+            _ => "image/png",
+        };
+        return Some((mime, b64.to_string()));
+    }
+
+    // 2. Server-generated local media output fields (deliberately excludes caller-echoed `file_path`).
+    let candidate_keys = ["saved_path", "path", "image_path", "local_path"];
     for key in candidate_keys {
         if let Some(p) = fields.get(key).and_then(|v| v.as_str()) {
             let lower = p.to_ascii_lowercase();
@@ -920,11 +939,15 @@ fn extract_inline_image(fields: &serde_json::Map<String, Value>) -> Option<(&'st
             } else {
                 continue;
             };
-            let meta = std::fs::metadata(p).ok()?;
-            if meta.len() == 0 || meta.len() > MAX_INLINE_IMAGE_BYTES {
-                return None;
+            let Ok(meta) = std::fs::metadata(p) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INLINE_IMAGE_BYTES {
+                continue;
             }
-            let bytes = std::fs::read(p).ok()?;
+            let Ok(bytes) = std::fs::read(p) else {
+                continue;
+            };
             return Some((mime, encode_base64(&bytes)));
         }
     }
@@ -954,4 +977,91 @@ pub fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::WeChatCommand;
+
+    #[test]
+    fn catalog_contains_35_unique_tools() {
+        let tools = all_mcp_tools();
+        assert_eq!(tools.len(), 35);
+        let mut names = std::collections::HashSet::new();
+        for t in &tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(names.insert(name), "duplicate tool name: {name}");
+        }
+    }
+
+    #[test]
+    fn read_only_classification_excludes_qr_download_and_transcribe() {
+        assert!(!WeChatCommand::GetLoginQr { pid: None }.is_read_only());
+        assert!(
+            !WeChatCommand::DownloadChatMedia {
+                chat_name: "Alice".into(),
+                query: None,
+                media_type: None,
+                occurrence: 1,
+                output_dir: None,
+                forwarded_query: None,
+                sub_index: None,
+                pid: None,
+            }
+            .is_read_only()
+        );
+        assert!(
+            !WeChatCommand::TranscribeVoice {
+                chat_name: "Alice".into(),
+                query: None,
+                occurrence: 1,
+                pid: None,
+            }
+            .is_read_only()
+        );
+        assert!(WeChatCommand::WechatStatus { pid: None }.is_read_only());
+    }
+
+    #[test]
+    fn inline_image_ignores_caller_file_path_and_supports_base64() {
+        let qr_resp = crate::ToolResponse::ok_value(json!({
+            "mime_type": "image/png",
+            "image_base64": "iVBORw0KGgo="
+        }));
+        let mcp_qr = build_mcp_tool_result(&qr_resp);
+        let content = mcp_qr["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["data"], "iVBORw0KGgo=");
+
+        // Caller-supplied `file_path` (e.g. echoed by send_sticker) must never be read from disk.
+        let tmp =
+            std::env::temp_dir().join(format!("wechat_mcp_test_inline_{}.png", std::process::id()));
+        std::fs::write(&tmp, b"fake-png-bytes").unwrap();
+        let sticker_resp = crate::ToolResponse::ok_value(json!({
+            "file_path": tmp.to_string_lossy().to_string()
+        }));
+        let mcp_sticker = build_mcp_tool_result(&sticker_resp);
+        assert_eq!(mcp_sticker["content"].as_array().unwrap().len(), 1);
+
+        // Server-generated `path` (e.g. download_chat_media) IS inlined.
+        let dl_resp = crate::ToolResponse::ok_value(json!({
+            "path": tmp.to_string_lossy().to_string()
+        }));
+        let mcp_dl = build_mcp_tool_result(&dl_resp);
+        assert_eq!(mcp_dl["content"].as_array().unwrap().len(), 2);
+        assert_eq!(mcp_dl["content"][1]["type"], "image");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn percent_decode_and_base64_roundtrip() {
+        assert_eq!(percent_decode("Alice%20Smith%2FDev"), "Alice Smith/Dev");
+        assert_eq!(percent_decode("bad%ZZ%2"), "bad%ZZ%2");
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+    }
 }
