@@ -94,12 +94,24 @@ pub fn ensure_self_signed_cert(
     let key_pem = key_pair.serialize_pem();
 
     fs::write(cert_path, cert_pem).map_err(|e| format!("Failed to write cert PEM: {}", e))?;
-    fs::write(key_path, key_pem).map_err(|e| format!("Failed to write key PEM: {}", e))?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(key_path)
+            .map_err(|e| format!("Failed to open key PEM: {}", e))?;
+        f.write_all(key_pem.as_bytes())
+            .map_err(|e| format!("Failed to write key PEM: {}", e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(key_path, key_pem).map_err(|e| format!("Failed to write key PEM: {}", e))?;
     }
 
     Ok((cert_path.to_path_buf(), key_path.to_path_buf()))
@@ -190,12 +202,11 @@ impl AuthRateLimiter {
     pub fn check_locked(&self, key: &str) -> Option<u64> {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(key) {
-            if let Some(until) = entry.locked_until {
-                if now < until {
-                    return Some((until - now).as_secs().max(1));
-                }
-            }
+        if let Some(entry) = map.get(key)
+            && let Some(until) = entry.locked_until
+            && now < until
+        {
+            return Some((until - now).as_secs().max(1));
         }
         // Opportunistic cleanup if map grows large
         if map.len() > 1024 {
@@ -209,8 +220,26 @@ impl AuthRateLimiter {
 
     /// Record a failed auth attempt; returns `true` if this triggered a lockout.
     pub fn record_failure(&self, key: &str) -> bool {
+        const MAX_TRACKED_CLIENTS: usize = 10_000;
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TRACKED_CLIENTS && !map.contains_key(key) {
+            map.retain(|_, v| {
+                v.locked_until.map(|u| now < u).unwrap_or(false)
+                    || now.duration_since(v.first_failure) < self.window
+            });
+            while map.len() >= MAX_TRACKED_CLIENTS {
+                let evict_key = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.first_failure)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = evict_key {
+                    map.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
         let entry = map.entry(key.to_string()).or_insert(AuthFailureEntry {
             failures: 0,
             first_failure: now,
@@ -279,5 +308,19 @@ mod tests {
         // Success clears lockout/failures
         limiter.record_success("1.2.3.4");
         assert!(limiter.check_locked("1.2.3.4").is_none());
+    }
+
+    #[test]
+    fn auth_rate_limiter_enforces_memory_cap() {
+        let limiter = AuthRateLimiter::new(5, Duration::from_secs(60), Duration::from_secs(30));
+        for i in 0..10_050 {
+            limiter.record_failure(&format!("ip-{}", i));
+        }
+        let len = limiter.inner.lock().unwrap().len();
+        assert!(
+            len <= 10_000,
+            "Expected bounded map size <= 10000, got {}",
+            len
+        );
     }
 }

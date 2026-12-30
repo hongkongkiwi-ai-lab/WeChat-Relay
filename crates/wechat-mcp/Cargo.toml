@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rust MCP server for WeChat (29 tools) supporting both direct local macOS execution and remote wechat-relay mode."
+description = "Rust MCP server for WeChat (35 tools) supporting both direct local macOS execution and remote wechat-relay mode."
 
 [[bin]]
 name = "wechat-mcp"

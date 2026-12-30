@@ -55,12 +55,12 @@ impl AuditLogger {
     }
 
     fn rotate_if_needed(&self) {
-        if let Ok(meta) = std::fs::metadata(&self.path) {
-            if meta.len() >= MAX_AUDIT_LOG_BYTES {
-                let mut rotated = self.path.as_os_str().to_os_string();
-                rotated.push(".1");
-                let _ = std::fs::rename(&self.path, PathBuf::from(rotated));
-            }
+        if let Ok(meta) = std::fs::metadata(&self.path)
+            && meta.len() >= MAX_AUDIT_LOG_BYTES
+        {
+            let mut rotated = self.path.as_os_str().to_os_string();
+            rotated.push(".1");
+            let _ = std::fs::rename(&self.path, PathBuf::from(rotated));
         }
     }
 
@@ -71,10 +71,9 @@ impl AuditLogger {
             .create(true)
             .append(true)
             .open(&self.path)
+            && let Ok(line) = serde_json::to_string(entry)
         {
-            if let Ok(line) = serde_json::to_string(entry) {
-                let _ = writeln!(file, "{}", line);
-            }
+            let _ = writeln!(file, "{}", line);
         }
     }
 
@@ -263,18 +262,22 @@ pub fn validate_webhook_url(raw: &str, allow_private: bool) -> Result<(String, u
         {
             return Err(format!("Blocked private/local webhook host '{}'", host));
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if is_private_or_special_ip(ip) {
-                return Err(format!("Blocked private/special webhook IP '{}'", ip));
-            }
+        if let Ok(ip) = host.parse::<IpAddr>()
+            && is_private_or_special_ip(ip)
+        {
+            return Err(format!("Blocked private/special webhook IP '{}'", ip));
         }
     }
     Ok((host, port))
 }
 
-fn check_webhook_dns(host: &str, port: u16, allow_private: bool) -> Result<(), String> {
+fn check_webhook_dns(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<std::net::SocketAddr>, String> {
     if allow_private {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
@@ -283,7 +286,7 @@ fn check_webhook_dns(host: &str, port: u16, allow_private: bool) -> Result<(), S
     if addrs.is_empty() {
         return Err(format!("No DNS records for {}", host));
     }
-    for addr in addrs {
+    for addr in &addrs {
         if is_private_or_special_ip(addr.ip()) {
             return Err(format!(
                 "Blocked SSRF: webhook host '{}' resolved to private IP {}",
@@ -292,7 +295,26 @@ fn check_webhook_dns(host: &str, port: u16, allow_private: bool) -> Result<(), S
             ));
         }
     }
-    Ok(())
+    Ok(addrs)
+}
+
+fn sanitize_http_header_ascii(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "WeChat Notification".to_string()
+    } else {
+        collapsed
+    }
 }
 
 /// Outbound webhook dispatcher supporting ntfy.sh, Discord/Slack, and generic JSON webhooks.
@@ -324,10 +346,6 @@ impl WebhookDispatcher {
             allow_private,
             client,
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.urls.is_empty()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -405,29 +423,47 @@ impl WebhookDispatcher {
                         return;
                     }
                 };
-                if !allow_private {
+                let pinned_addrs = if !allow_private {
                     let h = host.clone();
                     let dns_ok =
                         tokio::task::spawn_blocking(move || check_webhook_dns(&h, port, false))
                             .await
                             .unwrap_or_else(|e| Err(format!("DNS task error: {}", e)));
-                    if let Err(e) = dns_ok {
-                        metrics
-                            .webhook_failures_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        warn!("Webhook {} blocked: {}", url, e);
-                        return;
+                    match dns_ok {
+                        Ok(addrs) => Some(addrs),
+                        Err(e) => {
+                            metrics
+                                .webhook_failures_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            warn!("Webhook {} blocked: {}", url, e);
+                            return;
+                        }
                     }
-                }
+                } else {
+                    None
+                };
+
+                // Pin the validated DNS addresses to prevent DNS rebinding SSRF between check and request
+                let pinned_client = if let Some(addrs) = pinned_addrs.filter(|a| !a.is_empty()) {
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(8))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .resolve_to_addrs(&host, &addrs)
+                        .build()
+                        .unwrap_or(client)
+                } else {
+                    client
+                };
 
                 let req = if url.contains("ntfy.sh") || url.contains("/ntfy/") {
-                    client
+                    let safe_title = sanitize_http_header_ascii(&title);
+                    pinned_client
                         .post(&url)
-                        .header("Title", &title)
+                        .header("Title", &safe_title)
                         .header("Tags", "speech_balloon")
                         .body(body)
                 } else {
-                    client.post(&url).json(&payload)
+                    pinned_client.post(&url).json(&payload)
                 };
                 match req.send().await {
                     Ok(resp) if resp.status().is_success() => {
@@ -572,5 +608,14 @@ mod tests {
         assert!(validate_webhook_url("https://discord.com/api/webhooks/123/abc", false).is_ok());
         // Private URLs allowed when explicitly opted in
         assert!(validate_webhook_url("http://127.0.0.1:9000/hook", true).is_ok());
+    }
+
+    #[test]
+    fn ntfy_header_sanitizes_unicode_and_control_chars() {
+        assert_eq!(
+            sanitize_http_header_ascii("WeChat: 张三 (Alice)\r\nInjected"),
+            "WeChat: (Alice) Injected"
+        );
+        assert_eq!(sanitize_http_header_ascii("微信群"), "WeChat Notification");
     }
 }

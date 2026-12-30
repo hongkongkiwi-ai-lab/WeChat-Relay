@@ -322,11 +322,11 @@ struct CacheSearchQuery {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    use sha2::{Digest, Sha256};
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (x, y) in ha.iter().zip(hb.iter()) {
         diff |= x ^ y;
     }
     diff == 0
@@ -336,15 +336,14 @@ fn extract_client_key(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     let allow_proxy_headers = peer.map(|p| p.ip().is_loopback()).unwrap_or(false);
     if allow_proxy_headers {
         for hdr in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
-            if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
-                if let Some(first) = val
+            if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok())
+                && let Some(first) = val
                     .split(',')
                     .next()
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
-                {
-                    return first.to_string();
-                }
+            {
+                return first.to_string();
             }
         }
     }
@@ -444,16 +443,16 @@ fn check_command_allowed(
             ),
         ));
     }
-    if let Some(ref allowlist) = state.allowed_tools {
-        if !allowlist.contains(tool_name) {
-            return Err(ToolResponse::err(
-                "forbidden_tool_not_allowed",
-                format!(
-                    "Tool '{}' is not in WECHAT_RELAY_ALLOWED_TOOLS allowlist.",
-                    tool_name
-                ),
-            ));
-        }
+    if let Some(ref allowlist) = state.allowed_tools
+        && !allowlist.contains(tool_name)
+    {
+        return Err(ToolResponse::err(
+            "forbidden_tool_not_allowed",
+            format!(
+                "Tool '{}' is not in WECHAT_RELAY_ALLOWED_TOOLS allowlist.",
+                tool_name
+            ),
+        ));
     }
     Ok(())
 }
@@ -462,24 +461,23 @@ fn check_auth(expected: &Option<String>, headers: &HeaderMap, query_token: Optio
     let Some(secret) = expected else {
         return true;
     };
-    if let Some(qt) = query_token {
-        if constant_time_eq(qt.as_bytes(), secret.as_bytes()) {
-            return true;
-        }
+    if let Some(qt) = query_token
+        && constant_time_eq(qt.as_bytes(), secret.as_bytes())
+    {
+        return true;
     }
-    if let Some(hdr_tok) = headers.get("x-relay-token").and_then(|v| v.to_str().ok()) {
-        if constant_time_eq(hdr_tok.trim().as_bytes(), secret.as_bytes()) {
-            return true;
-        }
+    if let Some(hdr_tok) = headers.get("x-relay-token").and_then(|v| v.to_str().ok())
+        && constant_time_eq(hdr_tok.trim().as_bytes(), secret.as_bytes())
+    {
+        return true;
     }
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
         let mut parts = auth.splitn(2, ' ');
-        if let (Some(scheme), Some(bearer)) = (parts.next(), parts.next()) {
-            if scheme.eq_ignore_ascii_case("bearer")
-                && constant_time_eq(bearer.trim().as_bytes(), secret.as_bytes())
-            {
-                return true;
-            }
+        if let (Some(scheme), Some(bearer)) = (parts.next(), parts.next())
+            && scheme.eq_ignore_ascii_case("bearer")
+            && constant_time_eq(bearer.trim().as_bytes(), secret.as_bytes())
+        {
+            return true;
         }
     }
     false
@@ -521,42 +519,40 @@ async fn build_sync_snapshot(
 
     let resolved_pid = pid.or_else(|| instances.first().map(|i| i.pid));
 
-    if force_refresh {
-        if let Some(target_pid) = resolved_pid {
-            let eng = state.engine.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                eng.execute(WeChatCommand::ListRecentChats {
-                    limit: 40,
-                    unread_only: false,
+    if force_refresh && let Some(target_pid) = resolved_pid {
+        let eng = state.engine.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            eng.execute(WeChatCommand::ListRecentChats {
+                limit: 40,
+                unread_only: false,
+                pid: Some(target_pid),
+            })
+        })
+        .await;
+        if let Ok(resp) = res {
+            cache_response(&state.cache, "list_recent_chats", Some(target_pid), &resp);
+        }
+        if let Some(ref chat_name) = active_chat {
+            let eng2 = state.engine.clone();
+            let chat_clone = chat_name.clone();
+            let mres = tokio::task::spawn_blocking(move || {
+                eng2.execute(WeChatCommand::FetchMessagesByChat {
+                    chat_name: chat_clone,
+                    limit: 30,
+                    offset: 0,
+                    expand_forwarded: false,
+                    transcribe_voice: false,
                     pid: Some(target_pid),
                 })
             })
             .await;
-            if let Ok(resp) = res {
-                cache_response(&state.cache, "list_recent_chats", Some(target_pid), &resp);
-            }
-            if let Some(ref chat_name) = active_chat {
-                let eng2 = state.engine.clone();
-                let chat_clone = chat_name.clone();
-                let mres = tokio::task::spawn_blocking(move || {
-                    eng2.execute(WeChatCommand::FetchMessagesByChat {
-                        chat_name: chat_clone,
-                        limit: 30,
-                        offset: 0,
-                        expand_forwarded: false,
-                        transcribe_voice: false,
-                        pid: Some(target_pid),
-                    })
-                })
-                .await;
-                if let Ok(mresp) = mres {
-                    cache_response(
-                        &state.cache,
-                        "fetch_messages_by_chat",
-                        Some(target_pid),
-                        &mresp,
-                    );
-                }
+            if let Ok(mresp) = mres {
+                cache_response(
+                    &state.cache,
+                    "fetch_messages_by_chat",
+                    Some(target_pid),
+                    &mresp,
+                );
             }
         }
     }
@@ -775,16 +771,12 @@ async fn main() {
                     for dir in [cleanup_state.upload_dir.as_path(), Path::new(MEDIA_DIR)] {
                         if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
                             while let Ok(Some(entry)) = rd.next_entry().await {
-                                if let Ok(meta) = entry.metadata().await {
-                                    if meta.is_file() {
-                                        if let Ok(modified) = meta.modified() {
-                                            if now.duration_since(modified).unwrap_or_default()
-                                                > ttl
-                                            {
-                                                let _ = tokio::fs::remove_file(entry.path()).await;
-                                            }
-                                        }
-                                    }
+                                if let Ok(meta) = entry.metadata().await
+                                    && meta.is_file()
+                                    && let Ok(modified) = meta.modified()
+                                    && now.duration_since(modified).unwrap_or_default() > ttl
+                                {
+                                    let _ = tokio::fs::remove_file(entry.path()).await;
                                 }
                             }
                         }
@@ -857,88 +849,87 @@ async fn main() {
                     })
                     .await;
 
-                    if let Ok(resp) = res {
-                        if resp.ok {
-                            let has_updates = resp
+                    if let Ok(resp) = res
+                        && resp.ok
+                    {
+                        let has_updates = resp
+                            .fields
+                            .get("has_updates")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if has_updates || tick_count.is_multiple_of(5) {
+                            let chats: Vec<ChatSession> = resp
                                 .fields
-                                .get("has_updates")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if has_updates || tick_count % 5 == 0 {
-                                let chats: Vec<ChatSession> = resp
-                                    .fields
-                                    .get("chats")
-                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                    .unwrap_or_default();
-                                let deltas: Vec<UnreadDelta> = resp
-                                    .fields
-                                    .get("deltas")
-                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                    .unwrap_or_default();
-                                let total_unread =
-                                    resp.fields
-                                        .get("total_unread")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0) as u32;
-                                let active_chat = resp
-                                    .fields
-                                    .get("active_chat")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                                    .or_else(|| {
-                                        chats.iter().find(|c| c.is_active).map(|c| c.name.clone())
-                                    });
+                                .get("chats")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or_default();
+                            let deltas: Vec<UnreadDelta> = resp
+                                .fields
+                                .get("deltas")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or_default();
+                            let total_unread = resp
+                                .fields
+                                .get("total_unread")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
+                            let active_chat = resp
+                                .fields
+                                .get("active_chat")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .or_else(|| {
+                                    chats.iter().find(|c| c.is_active).map(|c| c.name.clone())
+                                });
 
-                                let _ = poll_state.cache.upsert_chats(target_pid, &chats);
+                            let _ = poll_state.cache.upsert_chats(target_pid, &chats);
 
-                                publish_event(
-                                    &poll_state,
-                                    RelayEvent::UnreadUpdate {
-                                        pid: Some(target_pid),
-                                        chats,
-                                        deltas: deltas.clone(),
-                                        total_unread,
-                                        timestamp: Utc::now(),
-                                    },
-                                );
+                            publish_event(
+                                &poll_state,
+                                RelayEvent::UnreadUpdate {
+                                    pid: Some(target_pid),
+                                    chats,
+                                    deltas: deltas.clone(),
+                                    total_unread,
+                                    timestamp: Utc::now(),
+                                },
+                            );
 
-                                // Active-chat live message diff push:
-                                // On unread deltas or every 3rd tick, passively snapshot the active chat's
-                                // visible messages (never triggering disruptive Cmd+F GUI searches),
-                                // persist to SQLite, and broadcast RelayEvent::NewMessages if any new bubbles appeared.
-                                if let Some(active_name) = active_chat {
-                                    if !active_name.trim().is_empty()
-                                        && (has_updates || tick_count % 3 == 0)
-                                    {
-                                        let eng_msg = poll_state.engine.clone();
-                                        let chat_for_fetch = active_name.clone();
-                                        let msg_res = tokio::task::spawn_blocking(move || {
-                                            eng_msg.snapshot_active_chat_messages(
-                                                Some(chat_for_fetch.as_str()),
-                                                20,
-                                                Some(target_pid),
-                                            )
-                                        })
-                                        .await;
-                                        if let Ok(Ok(Some((opened_chat, fetched)))) = msg_res {
-                                            if let Ok(newly_added) = poll_state
-                                                .cache
-                                                .upsert_messages(target_pid, &opened_chat, &fetched)
-                                            {
-                                                if !newly_added.is_empty() {
-                                                    publish_event(
-                                                        &poll_state,
-                                                        RelayEvent::NewMessages {
-                                                            pid: Some(target_pid),
-                                                            chat_name: opened_chat,
-                                                            messages: newly_added,
-                                                            timestamp: Utc::now(),
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
+                            // Active-chat live message diff push:
+                            // On unread deltas or every 3rd tick, passively snapshot the active chat's
+                            // visible messages (never triggering disruptive Cmd+F GUI searches),
+                            // persist to SQLite, and broadcast RelayEvent::NewMessages if any new bubbles appeared.
+                            if let Some(active_name) = active_chat
+                                && !active_name.trim().is_empty()
+                                && (has_updates || tick_count.is_multiple_of(3))
+                            {
+                                let eng_msg = poll_state.engine.clone();
+                                let chat_for_fetch = active_name.clone();
+                                let msg_res = tokio::task::spawn_blocking(move || {
+                                    eng_msg.snapshot_active_chat_messages(
+                                        Some(chat_for_fetch.as_str()),
+                                        20,
+                                        Some(target_pid),
+                                    )
+                                })
+                                .await;
+                                if let Ok(Ok(Some((opened_chat, fetched)))) = msg_res
+                                    && let Ok(newly_added) = poll_state.cache.upsert_messages(
+                                        target_pid,
+                                        &opened_chat,
+                                        &fetched,
+                                    )
+                                    && !newly_added.is_empty()
+                                {
+                                    publish_event(
+                                        &poll_state,
+                                        RelayEvent::NewMessages {
+                                            pid: Some(target_pid),
+                                            chat_name: opened_chat,
+                                            messages: newly_added,
+                                            timestamp: Utc::now(),
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -1028,6 +1019,10 @@ async fn main() {
                 hdrs.insert(
                     HeaderName::from_static("referrer-policy"),
                     HeaderValue::from_static("no-referrer"),
+                );
+                hdrs.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'"),
                 );
                 if tls_enabled_flag {
                     hdrs.insert(
@@ -1179,8 +1174,10 @@ async fn metrics_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (code, "Unauthorized").into_response();
+    match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(AuthScope::Full) => {}
+        Ok(AuthScope::ReadOnly) => return (StatusCode::FORBIDDEN, "Forbidden").into_response(),
+        Err(code) => return (code, "Unauthorized").into_response(),
     }
     let stats = state.cache.stats().ok();
     let cached_chats = stats.as_ref().map(|s| s.total_chats).unwrap_or(0);
@@ -1208,8 +1205,10 @@ async fn audit_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (code, "Unauthorized").into_response();
+    match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(AuthScope::Full) => {}
+        Ok(AuthScope::ReadOnly) => return (StatusCode::FORBIDDEN, "Forbidden").into_response(),
+        Err(code) => return (code, "Unauthorized").into_response(),
     }
     let entries = state.audit.tail(200);
     (
@@ -1224,13 +1223,22 @@ async fn audit_handler(
 
 async fn health_handler(
     State(state): State<Arc<AppState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
     let upd = state.updater.snapshot();
     let auth_required = state.token.is_some() || state.readonly_token.is_some();
-    let is_authed =
-        !auth_required || resolve_auth_scope(&state, &headers, q.token.as_deref()).is_some();
+    let supplied_creds = q.token.is_some()
+        || headers.contains_key("x-relay-token")
+        || headers.contains_key("authorization");
+    let is_authed = if !auth_required {
+        true
+    } else if supplied_creds {
+        check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()).is_ok()
+    } else {
+        false
+    };
     let tls_fp = if is_authed {
         state.tls_fingerprint_sha256.clone()
     } else {
@@ -1274,8 +1282,15 @@ async fn update_status_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (code, Json(json!({ "ok": false, "error": "Unauthorized" })));
+    match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(AuthScope::Full) => {}
+        Ok(AuthScope::ReadOnly) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Full-access token required" })),
+            );
+        }
+        Err(code) => return (code, Json(json!({ "ok": false, "error": "Unauthorized" }))),
     }
     (
         StatusCode::OK,
@@ -1376,20 +1391,19 @@ async fn sync_handler(
     let latest_seq = state.event_log.latest_seq();
     let force_refresh = q.force_refresh.unwrap_or(false);
 
-    if let Some(since_seq) = q.since_seq {
-        if !force_refresh {
-            if let ReplayOutcome::Events(events) = state.event_log.replay_since(since_seq, q.pid) {
-                return (
-                    StatusCode::OK,
-                    Json(ToolResponse::ok_value(json!({
-                        "mode": "replay",
-                        "latest_seq": latest_seq,
-                        "since_seq": since_seq,
-                        "events": events,
-                    }))),
-                );
-            }
-        }
+    if let Some(since_seq) = q.since_seq
+        && !force_refresh
+        && let ReplayOutcome::Events(events) = state.event_log.replay_since(since_seq, q.pid)
+    {
+        return (
+            StatusCode::OK,
+            Json(ToolResponse::ok_value(json!({
+                "mode": "replay",
+                "latest_seq": latest_seq,
+                "since_seq": since_seq,
+                "events": events,
+            }))),
+        );
     }
 
     let snapshot = build_sync_snapshot(
@@ -1417,21 +1431,26 @@ async fn status_handler(
     headers: HeaderMap,
     Query(q): Query<PidTokenQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (
-            code,
-            Json(ToolResponse::err(
-                "unauthorized",
-                "Invalid or missing bearer token.",
-            )),
-        );
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(ToolResponse::err(
+                    "unauthorized",
+                    "Invalid or missing bearer token.",
+                )),
+            );
+        }
+    };
+    let cmd = WeChatCommand::WechatStatus { pid: q.pid };
+    if let Err(denied) = check_command_allowed(&state, scope, &cmd) {
+        return (StatusCode::FORBIDDEN, Json(denied));
     }
     let eng = state.engine.clone();
-    let pid = q.pid;
-    let resp =
-        tokio::task::spawn_blocking(move || eng.execute(WeChatCommand::WechatStatus { pid }))
-            .await
-            .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
+    let resp = tokio::task::spawn_blocking(move || eng.execute(cmd))
+        .await
+        .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
     (StatusCode::OK, Json(resp))
 }
 
@@ -1441,20 +1460,26 @@ async fn instances_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (
-            code,
-            Json(ToolResponse::err(
-                "unauthorized",
-                "Invalid or missing bearer token.",
-            )),
-        );
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(ToolResponse::err(
+                    "unauthorized",
+                    "Invalid or missing bearer token.",
+                )),
+            );
+        }
+    };
+    let cmd = WeChatCommand::ListWechatInstances {};
+    if let Err(denied) = check_command_allowed(&state, scope, &cmd) {
+        return (StatusCode::FORBIDDEN, Json(denied));
     }
     let eng = state.engine.clone();
-    let resp =
-        tokio::task::spawn_blocking(move || eng.execute(WeChatCommand::ListWechatInstances {}))
-            .await
-            .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
+    let resp = tokio::task::spawn_blocking(move || eng.execute(cmd))
+        .await
+        .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
     (StatusCode::OK, Json(resp))
 }
 
@@ -1464,21 +1489,27 @@ async fn chats_handler(
     headers: HeaderMap,
     Query(q): Query<ChatsQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (
-            code,
-            Json(ToolResponse::err(
-                "unauthorized",
-                "Invalid or missing bearer token.",
-            )),
-        );
-    }
-    let eng = state.engine.clone();
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(ToolResponse::err(
+                    "unauthorized",
+                    "Invalid or missing bearer token.",
+                )),
+            );
+        }
+    };
     let cmd = WeChatCommand::ListRecentChats {
         limit: q.limit.unwrap_or(20),
         unread_only: q.unread_only.unwrap_or(false),
         pid: q.pid,
     };
+    if let Err(denied) = check_command_allowed(&state, scope, &cmd) {
+        return (StatusCode::FORBIDDEN, Json(denied));
+    }
+    let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || eng.execute(cmd))
         .await
         .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
@@ -1492,16 +1523,18 @@ async fn messages_handler(
     headers: HeaderMap,
     Query(q): Query<MessagesQuery>,
 ) -> impl IntoResponse {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (
-            code,
-            Json(ToolResponse::err(
-                "unauthorized",
-                "Invalid or missing bearer token.",
-            )),
-        );
-    }
-    let eng = state.engine.clone();
+    let scope = match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(s) => s,
+        Err(code) => {
+            return (
+                code,
+                Json(ToolResponse::err(
+                    "unauthorized",
+                    "Invalid or missing bearer token.",
+                )),
+            );
+        }
+    };
     let cmd = WeChatCommand::FetchMessagesByChat {
         chat_name: q.chat_name,
         limit: q.limit.unwrap_or(20),
@@ -1510,6 +1543,10 @@ async fn messages_handler(
         transcribe_voice: true,
         pid: q.pid,
     };
+    if let Err(denied) = check_command_allowed(&state, scope, &cmd) {
+        return (StatusCode::FORBIDDEN, Json(denied));
+    }
+    let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || eng.execute(cmd))
         .await
         .unwrap_or_else(|e| ToolResponse::err("internal_error", e.to_string()));
@@ -1539,14 +1576,13 @@ fn cache_response(cache: &RelayCache, tool: &str, requested_pid: Option<i32>, re
             }
         }
         "fetch_messages_by_chat" => {
-            if let Some(chat_name) = resp.fields.get("chat_name").and_then(|v| v.as_str()) {
-                if let Some(msgs) = resp
+            if let Some(chat_name) = resp.fields.get("chat_name").and_then(|v| v.as_str())
+                && let Some(msgs) = resp
                     .fields
                     .get("messages")
                     .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
-                {
-                    let _ = cache.upsert_messages(pid, chat_name, &msgs);
-                }
+            {
+                let _ = cache.upsert_messages(pid, chat_name, &msgs);
             }
         }
         _ => {}
@@ -1776,10 +1812,10 @@ async fn execute_and_broadcast(
         .metrics
         .tool_invocations_total
         .fetch_add(1, Ordering::Relaxed);
-    if let Some(ref key) = idempotency_key {
-        if let Some(cached) = state.idempotency.get(key) {
-            return cached;
-        }
+    if let Some(ref key) = idempotency_key
+        && let Some(cached) = state.idempotency.get(key)
+    {
+        return cached;
     }
 
     let tool_name = command.tool_name().to_string();
@@ -1825,10 +1861,10 @@ async fn execute_and_broadcast(
 
     cache_response(&state.cache, &tool_name, resolved_pid, &resp);
 
-    if let Some(key) = idempotency_key {
-        if resp.ok {
-            state.idempotency.insert(key, resp.clone());
-        }
+    if let Some(key) = idempotency_key
+        && resp.ok
+    {
+        state.idempotency.insert(key, resp.clone());
     }
 
     publish_event(
@@ -1842,19 +1878,19 @@ async fn execute_and_broadcast(
         },
     );
 
-    if resp.ok {
-        if let Some((chat_name, messages, file_count)) = sent_info {
-            publish_event(
-                state,
-                RelayEvent::MessageSent {
-                    pid: resolved_pid,
-                    chat_name,
-                    messages,
-                    file_count,
-                    timestamp: Utc::now(),
-                },
-            );
-        }
+    if resp.ok
+        && let Some((chat_name, messages, file_count)) = sent_info
+    {
+        publish_event(
+            state,
+            RelayEvent::MessageSent {
+                pid: resolved_pid,
+                chat_name,
+                messages,
+                file_count,
+                timestamp: Utc::now(),
+            },
+        );
     }
 
     resp
@@ -1896,22 +1932,22 @@ async fn send_replay_or_snapshot(
     since_seq: Option<u64>,
     force_refresh: bool,
 ) {
-    if let Some(seq) = since_seq {
-        if !force_refresh {
-            match state.event_log.replay_since(seq, pid) {
-                ReplayOutcome::Events(events) => {
-                    for ev in events {
-                        let _ = reply_tx
-                            .send(WsServerMessage::Event {
-                                seq: ev.seq,
-                                event: ev.event,
-                            })
-                            .await;
-                    }
-                    return;
+    if let Some(seq) = since_seq
+        && !force_refresh
+    {
+        match state.event_log.replay_since(seq, pid) {
+            ReplayOutcome::Events(events) => {
+                for ev in events {
+                    let _ = reply_tx
+                        .send(WsServerMessage::Event {
+                            seq: ev.seq,
+                            event: ev.event,
+                        })
+                        .await;
                 }
-                ReplayOutcome::Gap { .. } => {}
+                return;
             }
+            ReplayOutcome::Gap { .. } => {}
         }
     }
 
@@ -1999,20 +2035,18 @@ async fn handle_ws_client(
                     match recv_res {
                         Ok(seq_ev) => {
                             let filter_pid = *sub_pid_writer.lock().unwrap_or_else(|e| e.into_inner());
-                            if let (Some(target), Some(ev_pid)) = (filter_pid, seq_ev.event.pid()) {
-                                if ev_pid != target {
+                            if let (Some(target), Some(ev_pid)) = (filter_pid, seq_ev.event.pid())
+                                && ev_pid != target {
                                     continue;
                                 }
-                            }
                             let msg = WsServerMessage::Event {
                                 seq: seq_ev.seq,
                                 event: seq_ev.event,
                             };
-                            if let Ok(txt) = serde_json::to_string(&msg) {
-                                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                            if let Ok(txt) = serde_json::to_string(&msg)
+                                && ws_tx.send(Message::Text(txt.into())).await.is_err() {
                                     break;
                                 }
-                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             warn!("WebSocket client lagged by {} events; sending self-healing SyncSnapshot", skipped);
@@ -2023,11 +2057,10 @@ async fn handle_ws_client(
                                 seq: writer_state.event_log.latest_seq(),
                                 event: snapshot,
                             };
-                            if let Ok(txt) = serde_json::to_string(&msg) {
-                                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                            if let Ok(txt) = serde_json::to_string(&msg)
+                                && ws_tx.send(Message::Text(txt.into())).await.is_err() {
                                     break;
                                 }
-                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -2035,11 +2068,10 @@ async fn handle_ws_client(
                 direct = reply_rx.recv() => {
                     match direct {
                         Some(direct) => {
-                            if let Ok(txt) = serde_json::to_string(&direct) {
-                                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                            if let Ok(txt) = serde_json::to_string(&direct)
+                                && ws_tx.send(Message::Text(txt.into())).await.is_err() {
                                     break;
                                 }
-                            }
                         }
                         None => break,
                     }
@@ -2317,13 +2349,13 @@ fn enforce_upload_quota(upload_dir: &Path, incoming_bytes: u64, max_bytes: u64) 
     let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
     for entry in rd.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                let len = meta.len();
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                total = total.saturating_add(len);
-                entries.push((entry.path(), len, mtime));
-            }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total = total.saturating_add(len);
+            entries.push((entry.path(), len, mtime));
         }
     }
     if total.saturating_add(incoming_bytes) <= max_bytes {
@@ -2461,7 +2493,14 @@ async fn media_file_handler(
         Ok(p) => p,
         Err(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
     };
-    let allowed_roots = [state.upload_dir.clone(), PathBuf::from(MEDIA_DIR)];
+    let mut allowed_roots = vec![state.upload_dir.clone()];
+    // Only allow MEDIA_DIR (/tmp/wechat-mcp-media) if it is a real directory and NOT a symlink
+    if let Ok(meta) = std::fs::symlink_metadata(MEDIA_DIR)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        allowed_roots.push(PathBuf::from(MEDIA_DIR));
+    }
     let is_allowed = allowed_roots.iter().any(|root| {
         std::fs::canonicalize(root)
             .map(|r| canon.starts_with(r))
@@ -2531,7 +2570,7 @@ async fn handle_mcp_single_request(
                         "prompts": { "listChanged": false }
                     },
                     "serverInfo": { "name": "wechat-relay-mcp", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "WeChat Relay Streamable HTTP MCP endpoint. Supports all 31 live WeChat tools, 3 instant SQLite cache tools (list_cached_chats, get_cached_messages, search_cached_messages), MCP resources (wechat://...), and workflow prompts."
+                    "instructions": "WeChat Relay Streamable HTTP MCP endpoint. Supports all 32 live WeChat tools, 3 instant SQLite cache tools (list_cached_chats, get_cached_messages, search_cached_messages), MCP resources (wechat://...), and workflow prompts."
                 }
             })
         }
@@ -2612,7 +2651,26 @@ async fn handle_mcp_single_request(
                 .unwrap_or_else(|| json!({}));
             touch_http_activity(state);
 
-            // Instant zero-GUI SQLite cache tools
+            // Instant zero-GUI SQLite cache tools (still subject to WECHAT_RELAY_ALLOWED_TOOLS)
+            if matches!(
+                tool_name,
+                "list_cached_chats" | "get_cached_messages" | "search_cached_messages"
+            ) && let Some(ref allowlist) = state.allowed_tools
+                && !allowlist.contains(tool_name)
+            {
+                let denied = ToolResponse::err(
+                    "forbidden_tool_not_allowed",
+                    format!(
+                        "Tool '{}' is not in WECHAT_RELAY_ALLOWED_TOOLS allowlist.",
+                        tool_name
+                    ),
+                );
+                let result_val = wechat_protocol::build_mcp_tool_result(&denied);
+                return (
+                    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result_val })),
+                    new_session_id,
+                );
+            }
             if let Some(cache_resp) = execute_cache_mcp_tool(state, tool_name, &arguments) {
                 let result_val = wechat_protocol::build_mcp_tool_result(&cache_resp);
                 json!({
@@ -2787,20 +2845,20 @@ async fn read_mcp_resource(state: &Arc<AppState>, uri: &str) -> Result<String, S
         let stats = state.cache.stats().map_err(|e| e.to_string())?;
         return serde_json::to_string_pretty(&stats).map_err(|e| e.to_string());
     }
-    if let Some(rest) = uri.strip_prefix("wechat://chats/") {
-        if let Some(encoded_name) = rest.strip_suffix("/messages") {
-            let chat_name = wechat_protocol::percent_decode(encoded_name);
-            let messages = state
-                .cache
-                .get_messages(None, &chat_name, 100, 0)
-                .map_err(|e| e.to_string())?;
-            return serde_json::to_string_pretty(&json!({
-                "chat_name": chat_name,
-                "count": messages.len(),
-                "messages": messages,
-            }))
-            .map_err(|e| e.to_string());
-        }
+    if let Some(rest) = uri.strip_prefix("wechat://chats/")
+        && let Some(encoded_name) = rest.strip_suffix("/messages")
+    {
+        let chat_name = wechat_protocol::percent_decode(encoded_name);
+        let messages = state
+            .cache
+            .get_messages(None, &chat_name, 100, 0)
+            .map_err(|e| e.to_string())?;
+        return serde_json::to_string_pretty(&json!({
+            "chat_name": chat_name,
+            "count": messages.len(),
+            "messages": messages,
+        }))
+        .map_err(|e| e.to_string());
     }
     if let Some(encoded_q) = uri.strip_prefix("wechat://search/") {
         let query = wechat_protocol::percent_decode(encoded_q);
@@ -2843,13 +2901,22 @@ async fn mcp_http_handler(
         }
     };
 
-    // Validate existing Mcp-Session-Id if present and not an initialize request
+    // Validate existing Mcp-Session-Id if present and not an initialize request (single or batch)
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        let is_init = payload
-            .get("method")
-            .and_then(|v| v.as_str())
-            .map(|m| m == "initialize")
-            .unwrap_or(false);
+        let is_init = if let Some(arr) = payload.as_array() {
+            arr.iter().any(|item| {
+                item.get("method")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m == "initialize")
+                    .unwrap_or(false)
+            })
+        } else {
+            payload
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(|m| m == "initialize")
+                .unwrap_or(false)
+        };
         if !is_init && !state.validate_mcp_session(sid) {
             return (
                 StatusCode::NOT_FOUND,
@@ -2897,12 +2964,12 @@ async fn mcp_http_handler(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string())
     });
-    if let Some(sid) = session_hdr {
-        if let Ok(val) = HeaderValue::from_str(&sid) {
-            response
-                .headers_mut()
-                .insert(HeaderName::from_static("mcp-session-id"), val);
-        }
+    if let Some(sid) = session_hdr
+        && let Ok(val) = HeaderValue::from_str(&sid)
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("mcp-session-id"), val);
     }
     response
 }
@@ -2916,10 +2983,10 @@ async fn mcp_sse_handler(
     if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
         return (code, "Unauthorized").into_response();
     }
-    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        if !state.validate_mcp_session(sid) {
-            return (StatusCode::NOT_FOUND, "Unknown MCP session").into_response();
-        }
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
+        && !state.validate_mcp_session(sid)
+    {
+        return (StatusCode::NOT_FOUND, "Unknown MCP session").into_response();
     }
 
     let last_event_id = headers
@@ -2995,8 +3062,10 @@ async fn mcp_delete_handler(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if let Err(code) = check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
-        return (code, "Unauthorized").into_response();
+    match check_auth_rate_limited(&state, peer.0, &headers, q.token.as_deref()) {
+        Ok(AuthScope::Full) => {}
+        Ok(AuthScope::ReadOnly) => return (StatusCode::FORBIDDEN, "Forbidden").into_response(),
+        Err(code) => return (code, "Unauthorized").into_response(),
     }
     if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
         state.remove_mcp_session(sid);
@@ -3087,8 +3156,10 @@ mod tests {
     #[tokio::test]
     async fn health_hides_sensitive_fields_when_unauthenticated() {
         let state = build_test_state(None, Some("ro-only"));
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let resp = health_handler(
             State(state.clone()),
+            PeerAddr(Some(peer)),
             HeaderMap::new(),
             Query(TokenQuery { token: None }),
         )
@@ -3104,6 +3175,7 @@ mod tests {
 
         let authed = health_handler(
             State(state),
+            PeerAddr(Some(peer)),
             HeaderMap::new(),
             Query(TokenQuery {
                 token: Some("ro-only".to_string()),

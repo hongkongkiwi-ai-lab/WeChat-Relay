@@ -46,10 +46,10 @@ impl EventLog {
     /// Assign the next monotonic sequence number to `event` and retain it in
     /// the ring buffer if `event.is_replayable()`.
     pub fn record(&self, event: RelayEvent) -> SequencedEvent {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let sequenced = SequencedEvent { seq, event };
         if sequenced.event.is_replayable() {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= self.capacity {
                 guard.pop_front();
             }
@@ -60,6 +60,7 @@ impl EventLog {
 
     /// Replay events strictly newer than `since_seq`, optionally filtered to `pid`.
     pub fn replay_since(&self, since_seq: u64, pid: Option<i32>) -> ReplayOutcome {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let latest = self.latest_seq();
         if since_seq == latest {
             return ReplayOutcome::Events(Vec::new());
@@ -73,7 +74,6 @@ impl EventLog {
             return ReplayOutcome::Gap { latest_seq: latest };
         }
 
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let oldest_seq = match guard.front() {
             Some(first) => first.seq,
             None => {
@@ -132,10 +132,10 @@ impl IdempotencyCache {
     pub fn get(&self, key: &str) -> Option<ToolResponse> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if let Some(entry) = guard.get(key) {
-            if now.duration_since(entry.inserted_at) <= self.ttl {
-                return Some(entry.response.clone());
-            }
+        if let Some(entry) = guard.get(key)
+            && now.duration_since(entry.inserted_at) <= self.ttl
+        {
+            return Some(entry.response.clone());
         }
         guard.remove(key);
         None
@@ -183,18 +183,18 @@ pub fn detect_network_ips() -> (Option<String>, Option<String>) {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("inet ") {
-                if let Some(ip) = rest.split_whitespace().next() {
-                    if ip == "127.0.0.1" || ip.starts_with("169.254.") {
-                        continue;
+            if let Some(rest) = trimmed.strip_prefix("inet ")
+                && let Some(ip) = rest.split_whitespace().next()
+            {
+                if ip == "127.0.0.1" || ip.starts_with("169.254.") {
+                    continue;
+                }
+                if is_tailscale_ipv4(ip) {
+                    if tailscale_ip.is_none() {
+                        tailscale_ip = Some(ip.to_string());
                     }
-                    if is_tailscale_ipv4(ip) {
-                        if tailscale_ip.is_none() {
-                            tailscale_ip = Some(ip.to_string());
-                        }
-                    } else if is_private_lan_ipv4(ip) && lan_ip.is_none() {
-                        lan_ip = Some(ip.to_string());
-                    }
+                } else if is_private_lan_ipv4(ip) && lan_ip.is_none() {
+                    lan_ip = Some(ip.to_string());
                 }
             }
         }
