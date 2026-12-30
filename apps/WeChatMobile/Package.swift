@@ -14,6 +14,11 @@ let package = Package(
         .target(
             name: "WeChatMobileKit",
             path: "Sources/WeChatMobile"
+        ),
+        .testTarget(
+            name: "WeChatMobileKitTests",
+            dependencies: ["WeChatMobileKit"],
+            path: "Tests/WeChatMobileKitTests"
         )
     ]
 )

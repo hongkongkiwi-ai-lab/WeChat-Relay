@@ -61,6 +61,20 @@ public struct MobileRootView: View {
             .onOpenURL { url in
                 _ = manager.handleDeepLink(url)
             }
+            .onChange(of: manager.activeAccountId) { _, _ in
+                splitSelectedChat = nil
+            }
+            .alert(
+                "Error",
+                isPresented: Binding(
+                    get: { client.lastError != nil },
+                    set: { if !$0 { client.lastError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { client.lastError = nil }
+            } message: {
+                Text(client.lastError ?? "")
+            }
 
             if lockManager.isLocked {
                 lockOverlayView
@@ -147,6 +161,7 @@ public struct MobileRootView: View {
                     } label: {
                         Image(systemName: "arrow.left.arrow.right.circle")
                     }
+                    .accessibilityLabel("Switch relay account")
                 }
             }
         } content: {
@@ -545,10 +560,14 @@ public struct MobileChatsListView: View {
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
                         Task {
-                            _ = await client.invoke(tool: "manage_chat_session", args: [
+                            let res = await client.invoke(tool: "manage_chat_session", args: [
                                 "chat_name": chat.name,
-                                "action": "hide"
+                                "action": "hide",
+                                "confirm": true
                             ])
+                            if res["ok"] as? Bool != true {
+                                client.lastError = res["error"] as? String ?? "Failed to archive chat"
+                            }
                             await client.refreshChats()
                         }
                     } label: {

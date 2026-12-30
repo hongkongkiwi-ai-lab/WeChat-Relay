@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 import Network
 import CryptoKit
 import AVFoundation
@@ -7,26 +8,49 @@ import AVFoundation
 // MARK: - TLS SHA-256 Leaf Certificate Pinning Delegate
 
 public final class MobileRelayTLSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    private enum PinState: Equatable {
+        case unpinned
+        case pinned(String)
+        case invalid
+    }
+
     private let lock = NSLock()
-    private var pinnedSha256Hex: String?
+    private var pinState: PinState
 
     public init(pinnedFingerprint: String?) {
-        self.pinnedSha256Hex = Self.normalize(pinnedFingerprint)
+        self.pinState = Self.parse(pinnedFingerprint)
     }
 
     public func updatePinnedFingerprint(_ fp: String?) {
         lock.lock()
-        self.pinnedSha256Hex = Self.normalize(fp)
+        self.pinState = Self.parse(fp)
         lock.unlock()
     }
 
-    private static func normalize(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let hex = raw.replacingOccurrences(of: ":", with: "")
+    public static func isValidFingerprint(_ raw: String) -> Bool {
+        switch parse(raw) {
+        case .unpinned, .pinned:
+            return true
+        case .invalid:
+            return false
+        }
+    }
+
+    private static func parse(_ raw: String?) -> PinState {
+        guard let raw else { return .unpinned }
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.isEmpty { return .unpinned }
+        if cleaned.hasPrefix("sha256:") {
+            cleaned = String(cleaned.dropFirst("sha256:".count))
+        }
+        let hex = cleaned
+            .replacingOccurrences(of: ":", with: "")
             .replacingOccurrences(of: " ", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return hex.count == 64 ? hex : nil
+        guard hex.count == 64,
+              hex.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            return .invalid
+        }
+        return .pinned(hex)
     }
 
     public func urlSession(
@@ -41,26 +65,31 @@ public final class MobileRelayTLSDelegate: NSObject, URLSessionDelegate, @unchec
         }
 
         lock.lock()
-        let expected = pinnedSha256Hex
+        let state = pinState
         lock.unlock()
 
-        guard let expected else {
+        switch state {
+        case .unpinned:
             completionHandler(.performDefaultHandling, nil)
             return
-        }
-
-        guard let certs = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-              let leaf = certs.first else {
+        case .invalid:
+            // Fail closed when the user configured a malformed fingerprint pin.
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
-        }
-        let der = SecCertificateCopyData(leaf) as Data
-        let digest = SHA256.hash(data: der)
-        let actual = digest.map { String(format: "%02x", $0) }.joined()
-        if actual == expected {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
+        case .pinned(let expected):
+            guard let certs = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  let leaf = certs.first else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            let der = SecCertificateCopyData(leaf) as Data
+            let digest = SHA256.hash(data: der)
+            let actual = digest.map { String(format: "%02x", $0) }.joined()
+            if actual == expected {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
         }
     }
 }
@@ -113,9 +142,12 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
 
     private var wsTask: URLSessionWebSocketTask?
     private var heartbeatTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var pendingCallbacks: [String: CheckedContinuation<[String: Any], Never>] = [:]
     private var isManuallyDisconnected = false
     private var reconnectDelaySeconds: UInt64 = 1
+    private var reconnectGeneration: UInt64 = 0
+    private var messagesLoadToken = UUID()
     private var heartbeatIntervalSeconds: TimeInterval = 25
     private var lastServerActivityAt: Date = Date()
     private var lastPingSentAt: Date? = nil
@@ -154,7 +186,14 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
     deinit {
         pathMonitor.cancel()
         heartbeatTask?.cancel()
+        reconnectTask?.cancel()
         wsTask?.cancel(with: .goingAway, reason: nil)
+    }
+
+    public func shutdown() {
+        disconnect(manual: true)
+        pathMonitor.cancel()
+        session.invalidateAndCancel()
     }
 
     public func updateAccount(_ updated: RelayAccount) {
@@ -201,6 +240,8 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
                 let prev = self.lastPathSig
                 self.lastPathSig = sig
                 if path.status == .satisfied && !self.isManuallyDisconnected {
+                    // Ignore the initial path update if a connection attempt is already active.
+                    if prev == nil && self.wsTask != nil { return }
                     if !self.isConnected || (prev != nil && prev != sig) {
                         self.reconnectDelaySeconds = 1
                         self.connect()
@@ -231,11 +272,8 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
         }
         let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
         comps.path = basePath + path
-        var items = queryItems
-        if !account.token.isEmpty {
-            items.append(URLQueryItem(name: "token", value: account.token))
-        }
-        if !items.isEmpty { comps.queryItems = items }
+        // Auth tokens are sent exclusively via Authorization / X-Relay-Token headers, never in URL query strings.
+        if !queryItems.isEmpty { comps.queryItems = queryItems }
         return comps.url
     }
 
@@ -278,6 +316,9 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
 
     public func disconnect(manual: Bool = true) {
         isManuallyDisconnected = manual
+        reconnectGeneration &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
@@ -299,7 +340,7 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
                 guard let self, !Task.isCancelled, let ws = self.wsTask else { break }
                 let staleThreshold = max(35, interval * 2.5)
                 if Date().timeIntervalSince(self.lastServerActivityAt) > staleThreshold {
-                    self.handleDisconnect(reason: "Connection stalled — reconnecting...")
+                    self.handleDisconnect(task: ws, reason: "Connection stalled — reconnecting...")
                     break
                 }
                 self.lastPingSentAt = Date()
@@ -364,7 +405,8 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
         }
     }
 
-    private func handleDisconnect(reason: String) {
+    private func handleDisconnect(task: URLSessionWebSocketTask, reason: String) {
+        guard self.wsTask === task else { return }
         heartbeatTask?.cancel()
         heartbeatTask = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
@@ -379,9 +421,15 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
         guard !isManuallyDisconnected else { return }
         let delay = reconnectDelaySeconds
         reconnectDelaySeconds = min(reconnectDelaySeconds * 2, 20)
-        Task { [weak self] in
+        reconnectGeneration &+= 1
+        let gen = reconnectGeneration
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-            guard let self, !self.isManuallyDisconnected, !self.isConnected else { return }
+            guard let self, !Task.isCancelled,
+                  self.reconnectGeneration == gen,
+                  !self.isManuallyDisconnected,
+                  !self.isConnected else { return }
             self.connect()
         }
     }
@@ -403,7 +451,7 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
                 }
             } catch {
                 if self.wsTask === task {
-                    handleDisconnect(reason: "Disconnected — retrying...")
+                    handleDisconnect(task: task, reason: "Disconnected — retrying...")
                 }
                 return
             }
@@ -461,6 +509,7 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
             if let hbMs = ev["heartbeat_interval_ms"] as? Double, hbMs >= 5000 {
                 heartbeatIntervalSeconds = hbMs / 1000.0
             }
+            let hadPriorSeq = lastEventSeq > 0
             let serverLatestSeq = (ev["latest_seq"] as? NSNumber)?.uint64Value ?? 0
             if serverLatestSeq < lastEventSeq {
                 // Relay restarted — reset cursor so we accept a fresh snapshot
@@ -479,6 +528,9 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
             sendSubscribe(pid: selectedPid, activeChat: activeChat)
             statusMessage = "Connected · \(hostName) (\(instances.count) instance\(instances.count == 1 ? "" : "s"))"
             Task {
+                if hadPriorSeq {
+                    await syncNow(forceRefresh: false)
+                }
                 await loadCachedChats()
                 await loadCacheStats()
                 await refreshChats()
@@ -842,7 +894,8 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let ext = URL(fileURLWithPath: hostPath).pathExtension
         let safeExt = ext.isEmpty ? (msg.isVoiceMessage ? "m4a" : "png") : ext
-        let safeHash = String(UInt(bitPattern: msg.id.hashValue), radix: 16)
+        let digest = SHA256.hash(data: Data(msg.id.utf8))
+        let safeHash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
         let dest = dir.appendingPathComponent("\(safeHash).\(safeExt)")
         do {
             try data.write(to: dest)
@@ -886,10 +939,31 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
         await loadMessages(chatName: name, reset: true)
     }
 
+    public func selectInstance(pid: Int32) async {
+        guard selectedPid != pid else { return }
+        selectedPid = pid
+        activeChat = nil
+        messages = []
+        quotedMessage = nil
+        chatInfo = nil
+        chatInfoLines = []
+        messageOffset = 0
+        lastEventSeq = 0
+        sendSubscribe(pid: pid, activeChat: nil)
+        await loadCachedChats()
+        await refreshChats()
+    }
+
     public func loadMessages(chatName: String, reset: Bool = false) async {
         let targetPid = selectedPid
+        let loadToken = UUID()
+        messagesLoadToken = loadToken
         isLoadingMessages = true
-        defer { isLoadingMessages = false }
+        defer {
+            if messagesLoadToken == loadToken {
+                isLoadingMessages = false
+            }
+        }
         if reset { messageOffset = 0 }
         let res = await invoke(tool: "fetch_messages_by_chat", args: [
             "chat_name": chatName,
@@ -1279,7 +1353,7 @@ public final class MobileRelayClient: ObservableObject, Identifiable {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 200,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                let host = (obj["host_name"] as? String) ?? "relay"
+                let host = (obj["host"] as? String) ?? (obj["host_name"] as? String) ?? "relay"
                 let tls = (obj["tls_enabled"] as? Bool) == true ? "TLS 1.3" : "HTTP"
                 return (true, "OK (\(ms)ms · \(host) · \(tls))")
             }
@@ -1311,8 +1385,13 @@ public final class RelayAccountManager: ObservableObject {
     @Published public var accounts: [RelayAccount] = []
     @Published public var activeAccountId: UUID? = nil
     @Published public private(set) var clients: [UUID: MobileRelayClient] = [:]
+    @Published public private(set) var totalUnreadAcrossAllAccounts: UInt32 = 0
 
     private let storageKey = "wechat_mobile_relay_accounts_v1"
+    private var clientSubscriptions: [UUID: AnyCancellable] = [:]
+    private lazy var fallbackClient = MobileRelayClient(
+        account: RelayAccount(name: "Default", relayURL: "http://127.0.0.1:8765")
+    )
 
     public init() {
         loadAccounts()
@@ -1327,29 +1406,41 @@ public final class RelayAccountManager: ObservableObject {
         }
         activeAccountId = accounts.first?.id
         for acc in accounts {
-            let client = MobileRelayClient(account: acc)
-            clients[acc.id] = client
-            client.connect()
+            registerClient(for: acc)
+        }
+        recomputeTotalUnread()
+    }
+
+    private func registerClient(for acc: RelayAccount) {
+        let client = MobileRelayClient(account: acc)
+        clients[acc.id] = client
+        clientSubscriptions[acc.id] = client.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.recomputeTotalUnread()
+                self?.objectWillChange.send()
+            }
+        }
+        client.connect()
+    }
+
+    private func recomputeTotalUnread() {
+        let total = clients.values.reduce(UInt32(0)) { $0 + $1.totalUnread }
+        if totalUnreadAcrossAllAccounts != total {
+            totalUnreadAcrossAllAccounts = total
         }
     }
 
     public var activeClient: MobileRelayClient {
         if let id = activeAccountId, let c = clients[id] { return c }
         if let first = accounts.first, let c = clients[first.id] { return c }
-        let fallback = MobileRelayClient(account: RelayAccount(name: "Default", relayURL: "http://127.0.0.1:8765"))
-        return fallback
-    }
-
-    public var totalUnreadAcrossAllAccounts: UInt32 {
-        clients.values.reduce(0) { $0 + $1.totalUnread }
+        return fallbackClient
     }
 
     public func addAccount(_ account: RelayAccount) {
         accounts.append(account)
-        let client = MobileRelayClient(account: account)
-        clients[account.id] = client
-        client.connect()
+        registerClient(for: account)
         activeAccountId = account.id
+        recomputeTotalUnread()
         saveAccounts()
     }
 
@@ -1362,13 +1453,15 @@ public final class RelayAccountManager: ObservableObject {
     }
 
     public func deleteAccount(_ account: RelayAccount) {
-        clients[account.id]?.disconnect(manual: true)
+        clientSubscriptions.removeValue(forKey: account.id)?.cancel()
+        clients[account.id]?.shutdown()
         clients.removeValue(forKey: account.id)
         MobileOfflineCacheStore.clear(accountId: account.id)
         accounts.removeAll { $0.id == account.id }
         if activeAccountId == account.id {
             activeAccountId = accounts.first?.id
         }
+        recomputeTotalUnread()
         saveAccounts()
     }
 
