@@ -169,7 +169,7 @@ public struct MobileChatInfoSheet: View {
                     let target = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !target.isEmpty else { return }
                     Task {
-                        let ok = await client.manageGroupChat(chatName: chatName, action: "rename", newName: target)
+                        let ok = await client.manageGroupChat(chatName: chatName, action: "rename_group", newName: target)
                         statusFeedback = ok ? "Group renamed to \(target)" : client.lastError
                     }
                 }
@@ -191,7 +191,7 @@ public struct MobileChatInfoSheet: View {
                                 let text = newNotice.trimmingCharacters(in: .whitespacesAndNewlines)
                                 showNoticeSheet = false
                                 Task {
-                                    let ok = await client.manageGroupChat(chatName: chatName, action: "set_notice", notice: text)
+                                    let ok = await client.manageGroupChat(chatName: chatName, action: "edit_notice", notice: text)
                                     statusFeedback = ok ? "Notice updated" : client.lastError
                                 }
                             }

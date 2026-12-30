@@ -5,3 +5,5 @@
 *.log
 apps/WeChatDesktop/.build/
 apps/WeChatDesktop/.swiftpm/
+apps/WeChatMobile/.build/
+apps/WeChatMobile/.swiftpm/

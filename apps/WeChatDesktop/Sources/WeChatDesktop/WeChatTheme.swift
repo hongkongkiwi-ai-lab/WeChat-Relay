@@ -295,9 +295,13 @@ final class AvatarCache: ObservableObject {
     private var token: String = ProcessInfo.processInfo.environment["WECHAT_RELAY_TOKEN"]
         ?? UserDefaults.standard.string(forKey: "wechat_relay_token")
         ?? ""
+    private var session: URLSession = .shared
 
-    func configure(relayURL: String, token: String) {
+    func configure(relayURL: String, token: String, session: URLSession? = nil) {
         let normalized = relayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let session {
+            self.session = session
+        }
         if self.relayURL != normalized || self.token != token {
             self.relayURL = normalized
             self.token = token
@@ -315,11 +319,7 @@ final class AvatarCache: ObservableObject {
         if let missed = lastMissAt[key], Date().timeIntervalSince(missed) < 30 { return }
 
         guard var comps = URLComponents(string: "\(relayURL)/api/v1/avatars") else { return }
-        var items = [URLQueryItem(name: "name", value: key)]
-        if !token.isEmpty {
-            items.append(URLQueryItem(name: "token", value: token))
-        }
-        comps.queryItems = items
+        comps.queryItems = [URLQueryItem(name: "name", value: key)]
         guard let url = comps.url else { return }
 
         inFlight.insert(key)
@@ -330,10 +330,11 @@ final class AvatarCache: ObservableObject {
             req.setValue(token, forHTTPHeaderField: "X-Relay-Token")
         }
 
+        let activeSession = self.session
         Task {
             defer { self.inFlight.remove(key) }
             do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await activeSession.data(for: req)
                 if let http = resp as? HTTPURLResponse, http.statusCode == 200,
                    let img = NSImage(data: data) {
                     self.images[key] = img

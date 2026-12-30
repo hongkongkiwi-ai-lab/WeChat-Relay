@@ -1706,12 +1706,17 @@ struct ChatInfoDrawerView: View {
                             .controlSize(.small)
                         Button("Save") {
                             guard let chat = client.activeChat, !newRemark.isEmpty else { return }
+                            let remark = newRemark
                             Task {
-                                _ = await client.invoke(tool: "edit_contact_info", args: [
+                                let res = await client.invoke(tool: "edit_contact_info", args: [
                                     "chat_name": chat,
-                                    "remark": newRemark
+                                    "remark": remark
                                 ])
-                                newRemark = ""
+                                if res["ok"] as? Bool == true {
+                                    newRemark = ""
+                                } else {
+                                    client.lastError = res["error"] as? String ?? "Failed to update remark"
+                                }
                             }
                         }
                         .controlSize(.small)
@@ -1733,14 +1738,19 @@ struct ChatInfoDrawerView: View {
                             .controlSize(.small)
                         Button("Rename") {
                             guard let chat = client.activeChat, !newGroupName.isEmpty else { return }
+                            let target = newGroupName
                             Task {
-                                _ = await client.invoke(tool: "manage_group_chat", args: [
+                                let res = await client.invoke(tool: "manage_group_chat", args: [
                                     "chat_name": chat,
                                     "action": "rename_group",
-                                    "new_name": newGroupName,
+                                    "new_name": target,
                                     "confirm": true
                                 ])
-                                newGroupName = ""
+                                if res["ok"] as? Bool == true {
+                                    newGroupName = ""
+                                } else {
+                                    client.lastError = res["error"] as? String ?? "Failed to rename group"
+                                }
                             }
                         }
                         .controlSize(.small)
@@ -1753,14 +1763,19 @@ struct ChatInfoDrawerView: View {
                             .controlSize(.small)
                         Button("+") {
                             guard let chat = client.activeChat, !memberInput.isEmpty else { return }
+                            let member = memberInput
                             Task {
-                                _ = await client.invoke(tool: "manage_group_chat", args: [
+                                let res = await client.invoke(tool: "manage_group_chat", args: [
                                     "chat_name": chat,
                                     "action": "invite_members",
-                                    "members": [memberInput],
+                                    "members": [member],
                                     "confirm": true
                                 ])
-                                memberInput = ""
+                                if res["ok"] as? Bool == true {
+                                    memberInput = ""
+                                } else {
+                                    client.lastError = res["error"] as? String ?? "Failed to invite member"
+                                }
                             }
                         }
                         .accessibilityLabel("Invite member")
@@ -1770,14 +1785,19 @@ struct ChatInfoDrawerView: View {
                         .fixedSize()
                         Button("-") {
                             guard let chat = client.activeChat, !memberInput.isEmpty else { return }
+                            let member = memberInput
                             Task {
-                                _ = await client.invoke(tool: "manage_group_chat", args: [
+                                let res = await client.invoke(tool: "manage_group_chat", args: [
                                     "chat_name": chat,
                                     "action": "remove_members",
-                                    "members": [memberInput],
+                                    "members": [member],
                                     "confirm": true
                                 ])
-                                memberInput = ""
+                                if res["ok"] as? Bool == true {
+                                    memberInput = ""
+                                } else {
+                                    client.lastError = res["error"] as? String ?? "Failed to remove member"
+                                }
                             }
                         }
                         .accessibilityLabel("Remove member")
@@ -1793,14 +1813,19 @@ struct ChatInfoDrawerView: View {
                             .controlSize(.small)
                         Button("Post") {
                             guard let chat = client.activeChat, !newNotice.isEmpty else { return }
+                            let notice = newNotice
                             Task {
-                                _ = await client.invoke(tool: "manage_group_chat", args: [
+                                let res = await client.invoke(tool: "manage_group_chat", args: [
                                     "chat_name": chat,
                                     "action": "edit_notice",
-                                    "notice": newNotice,
+                                    "notice": notice,
                                     "confirm": true
                                 ])
-                                newNotice = ""
+                                if res["ok"] as? Bool == true {
+                                    newNotice = ""
+                                } else {
+                                    client.lastError = res["error"] as? String ?? "Failed to update group notice"
+                                }
                             }
                         }
                         .controlSize(.small)
@@ -1815,11 +1840,15 @@ struct ChatInfoDrawerView: View {
                             guard let chat = client.activeChat, !newGroupRemark.isEmpty else { return }
                             let remark = newGroupRemark
                             Task {
-                                _ = await client.invoke(tool: "edit_group_chat_info", args: [
+                                let res = await client.invoke(tool: "edit_group_chat_info", args: [
                                     "chat_name": chat,
                                     "group_remark": remark
                                 ])
-                                newGroupRemark = ""
+                                if res["ok"] as? Bool == true {
+                                    newGroupRemark = ""
+                                } else {
+                                    client.lastError = res["error"] as? String ?? "Failed to update group remark"
+                                }
                             }
                         }
                         .controlSize(.small)

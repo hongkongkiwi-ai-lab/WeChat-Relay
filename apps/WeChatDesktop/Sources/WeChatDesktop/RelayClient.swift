@@ -169,7 +169,7 @@ final class WeChatRelayClient: ObservableObject {
         cfg.timeoutIntervalForResource = 120
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 
-        AvatarCache.shared.configure(relayURL: self.relayURL, token: self.token)
+        AvatarCache.shared.configure(relayURL: self.relayURL, token: self.token, session: self.session)
         hydrateFromOfflineCache()
         requestNotificationPermission()
         startNetworkAndWakeObservers()
@@ -318,9 +318,6 @@ final class WeChatRelayClient: ObservableObject {
             lastEventSeq = 0
         }
         var queryItems: [URLQueryItem] = []
-        if !token.isEmpty {
-            queryItems.append(URLQueryItem(name: "token", value: token))
-        }
         if let pid = selectedPid {
             queryItems.append(URLQueryItem(name: "pid", value: String(pid)))
         }
@@ -1007,7 +1004,8 @@ final class WeChatRelayClient: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let ext = URL(fileURLWithPath: hostPath).pathExtension
         let safeExt = ext.isEmpty ? (msg.isVoiceMessage ? "m4a" : "png") : ext
-        let safeHash = String(UInt(bitPattern: msg.id.hashValue), radix: 16)
+        let digest = SHA256.hash(data: Data(msg.id.utf8))
+        let safeHash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
         let dest = dir.appendingPathComponent("\(safeHash).\(safeExt)")
         do {
             try data.write(to: dest)
