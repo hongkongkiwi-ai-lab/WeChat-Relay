@@ -10,5 +10,3 @@ description = "Shared 2-way wire protocol, domain models, and RPC commands for W
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-uuid.workspace = true

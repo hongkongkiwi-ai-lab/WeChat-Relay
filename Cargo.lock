@@ -2180,7 +2180,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tracing",
  "wechat-protocol",
 ]
 
@@ -2208,8 +2207,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
- "uuid",
 ]
 
 [[package]]
