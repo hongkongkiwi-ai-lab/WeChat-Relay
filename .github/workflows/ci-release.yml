@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-test:
@@ -20,6 +20,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
+            echo "error: tag $GITHUB_REF_NAME ($TAG_VER) does not match Cargo.toml version ($CARGO_VER)" >&2
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -32,8 +42,10 @@ jobs:
       - name: Cache SwiftPM build
         uses: actions/cache@v4
         with:
-          path: apps/WeChatDesktop/.build
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('apps/WeChatDesktop/Package.swift', 'apps/WeChatDesktop/Sources/**/*.swift') }}
+          path: |
+            apps/WeChatDesktop/.build
+            apps/WeChatMobile/.build
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('apps/WeChatDesktop/Package.swift', 'apps/WeChatDesktop/Sources/**/*.swift', 'apps/WeChatMobile/Package.swift', 'apps/WeChatMobile/Sources/**/*.swift') }}
           restore-keys: |
             ${{ runner.os }}-swiftpm-
 
@@ -41,21 +53,24 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Rust release binaries
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
 
       - name: Test desktop layout and contrast
         run: swift test --package-path apps/WeChatDesktop
 
+      - name: Test mobile kit
+        run: swift test --package-path apps/WeChatMobile
+
       - name: Build WeChatDesktop.app & DMG
         run: bash scripts/bundle-desktop-app.sh --dmg
 
-      - name: Verify WeChatMobile iOS Simulator build
+      - name: Verify WeChatMobileKit SwiftPM iOS Simulator build
         working-directory: apps/WeChatMobile
         run: xcodebuild -scheme WeChatMobile -destination 'generic/platform=iOS Simulator' build
 
@@ -77,8 +92,21 @@ jobs:
             dist/wechat-relay-macos-arm64.tar.gz
             dist/wechat-relay-macos-arm64.tar.gz.sha256
 
-      - name: Create GitHub Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Create GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: wechat-relay-macos-arm64
+          path: dist
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
