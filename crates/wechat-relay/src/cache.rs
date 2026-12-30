@@ -84,12 +84,18 @@ impl RelayCache {
                  VALUES (new.id, new.chat_name, COALESCE(new.sender_name, ''), new.text);
              END;",
         )?;
-        // One-time FTS5 rebuild if existing messages haven't been indexed yet
+        // One-time FTS5 rebuild if existing messages haven't been indexed yet.
+        // For external-content FTS5 tables, querying the FTS table directly reads the base table,
+        // so query `_docsize` to get the actual indexed document count.
         let msg_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM cached_messages", [], |r| r.get(0))?;
         if msg_count > 0 {
             let fts_count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM cached_messages_fts", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM cached_messages_fts_docsize",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap_or(0);
             if fts_count == 0 {
                 let _ = conn.execute(
@@ -348,10 +354,10 @@ impl RelayCache {
                     rows.collect::<rusqlite::Result<Vec<_>>>()
                 })
             };
-            if let Ok(hits) = fts_res {
-                if !hits.is_empty() {
-                    return Ok(hits);
-                }
+            if let Ok(hits) = fts_res
+                && !hits.is_empty()
+            {
+                return Ok(hits);
             }
         }
 

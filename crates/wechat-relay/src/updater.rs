@@ -158,10 +158,10 @@ impl AutoUpdater {
             .http
             .get(&url)
             .header("Accept", "application/vnd.github+json");
-        if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-            if !token.trim().is_empty() {
-                req = req.bearer_auth(token.trim());
-            }
+        if let Ok(token) = std::env::var("GITHUB_TOKEN")
+            && !token.trim().is_empty()
+        {
+            req = req.bearer_auth(token.trim());
         }
 
         let resp = match req.send().await {
@@ -294,10 +294,10 @@ impl AutoUpdater {
         );
 
         let mut req = self.http.get(asset_url);
-        if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-            if !token.trim().is_empty() {
-                req = req.bearer_auth(token.trim());
-            }
+        if let Ok(token) = std::env::var("GITHUB_TOKEN")
+            && !token.trim().is_empty()
+        {
+            req = req.bearer_auth(token.trim());
         }
         let resp = match req.send().await {
             Ok(r) if r.status().is_success() => r,
@@ -319,41 +319,48 @@ impl AutoUpdater {
             }
         };
 
-        // Verify SHA-256 checksum if a matching .sha256 asset exists in the release
-        if let Some(checksum_url) = sha256_url {
-            let mut c_req = self.http.get(checksum_url);
-            if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-                if !token.trim().is_empty() {
-                    c_req = c_req.bearer_auth(token.trim());
-                }
-            }
-            let c_resp = match c_req.send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    cleanup();
-                    return Err(format!(
-                        "SHA-256 checksum download failed with HTTP {}",
-                        r.status()
-                    ));
-                }
-                Err(e) => {
-                    cleanup();
-                    return Err(format!("SHA-256 checksum download failed: {}", e));
-                }
-            };
-            let checksum_text = match c_resp.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    cleanup();
-                    return Err(format!("Failed reading SHA-256 checksum: {}", e));
-                }
-            };
-            if let Err(e) = verify_sha256_bytes(&bytes, &checksum_text) {
+        // Require and verify SHA-256 checksum asset before extracting or executing the release binary
+        let checksum_url = match sha256_url {
+            Some(url) => url,
+            None => {
                 cleanup();
-                return Err(e);
+                return Err(
+                    "Refusing auto-update: release is missing a .sha256 checksum asset".to_string(),
+                );
             }
-            info!("Verified SHA-256 checksum for downloaded release tarball");
+        };
+        let mut c_req = self.http.get(checksum_url);
+        if let Ok(token) = std::env::var("GITHUB_TOKEN")
+            && !token.trim().is_empty()
+        {
+            c_req = c_req.bearer_auth(token.trim());
         }
+        let c_resp = match c_req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                cleanup();
+                return Err(format!(
+                    "SHA-256 checksum download failed with HTTP {}",
+                    r.status()
+                ));
+            }
+            Err(e) => {
+                cleanup();
+                return Err(format!("SHA-256 checksum download failed: {}", e));
+            }
+        };
+        let checksum_text = match c_resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                cleanup();
+                return Err(format!("Failed reading SHA-256 checksum: {}", e));
+            }
+        };
+        if let Err(e) = verify_sha256_bytes(&bytes, &checksum_text) {
+            cleanup();
+            return Err(e);
+        }
+        info!("Verified SHA-256 checksum for downloaded release tarball");
 
         let tarball_path = tmp_dir.join("release.tar.gz");
         if let Err(e) = tokio::fs::write(&tarball_path, &bytes).await {
@@ -382,8 +389,14 @@ impl AutoUpdater {
             }
 
             let new_relay = tmp_dir_blocking.join("wechat-relay");
-            if !new_relay.exists() {
-                return Err("Extracted archive does not contain wechat-relay binary".to_string());
+            let meta = std::fs::symlink_metadata(&new_relay).map_err(|_| {
+                "Extracted archive does not contain wechat-relay binary".to_string()
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(
+                    "Refusing auto-update: extracted wechat-relay is not a regular file"
+                        .to_string(),
+                );
             }
 
             #[cfg(unix)]

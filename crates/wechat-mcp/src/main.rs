@@ -184,13 +184,18 @@ impl Backend {
                 tls_pin,
             } => {
                 let url = format!("{}/api/v1/invoke", base_url.trim_end_matches('/'));
-                // Generate a stable request_id + idempotency key so retries over Cloudflare Tunnel / Tailscale / flaky Wi-Fi never double-send messages.
+                // Generate a unique request_id + idempotency key so retries over Cloudflare Tunnel / Tailscale / flaky Wi-Fi never double-send messages.
+                static REQ_COUNTER: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let seq = REQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let req_id = format!(
-                    "mcp-{}",
+                    "mcp-{}-{}-{}",
+                    std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos())
-                        .unwrap_or(0)
+                        .unwrap_or(0),
+                    seq
                 );
                 let req_body = InvokeRequest {
                     request_id: Some(req_id.clone()),
@@ -532,21 +537,19 @@ impl Backend {
                 }
             };
         }
-        if let Some(rest) = uri.strip_prefix("wechat://chats/") {
-            if let Some(encoded_name) = rest.strip_suffix("/messages") {
-                let chat_name = wechat_protocol::percent_decode(encoded_name);
-                let tr = self
-                    .execute_cache_tool(
-                        "get_cached_messages",
-                        &json!({ "chat_name": chat_name, "limit": 100 }),
-                        None,
-                    )
-                    .await
-                    .unwrap_or_else(|| {
-                        ToolResponse::err("resource_error", "Failed to read messages")
-                    });
-                return serde_json::to_string_pretty(&tr).map_err(|e| e.to_string());
-            }
+        if let Some(rest) = uri.strip_prefix("wechat://chats/")
+            && let Some(encoded_name) = rest.strip_suffix("/messages")
+        {
+            let chat_name = wechat_protocol::percent_decode(encoded_name);
+            let tr = self
+                .execute_cache_tool(
+                    "get_cached_messages",
+                    &json!({ "chat_name": chat_name, "limit": 100 }),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|| ToolResponse::err("resource_error", "Failed to read messages"));
+            return serde_json::to_string_pretty(&tr).map_err(|e| e.to_string());
         }
         if let Some(encoded_q) = uri.strip_prefix("wechat://search/") {
             let query = wechat_protocol::percent_decode(encoded_q);
@@ -724,7 +727,7 @@ fn run_install(args: &Args, claude: bool, cursor: bool, windsurf: bool, all: boo
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
 
-    let do_claude = all || claude || (!claude && !cursor && !windsurf);
+    let do_claude = all || claude || (!cursor && !windsurf);
     let do_cursor = all || cursor;
     let do_windsurf = all || windsurf;
 
@@ -819,7 +822,7 @@ async fn main() {
             }
             let client = builder.build().expect("Failed to build HTTP/TLS client");
             // When --tls-pin is set, verify the peer certificate on unauthenticated /health
-            // before sending any bearer tokens.
+            // before sending any bearer tokens (fail closed).
             if let Some(ref pin) = tls_pin {
                 let health_url = format!("{}/health", base_url.trim_end_matches('/'));
                 match client.get(&health_url).send().await {
@@ -830,11 +833,11 @@ async fn main() {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(
-                            "Initial --tls-pin probe to {} failed (will still enforce pin on every request): {}",
-                            health_url,
-                            e
+                        eprintln!(
+                            "Error: initial --tls-pin probe to {} failed: {}. Refusing to send bearer tokens to an unverified peer.",
+                            health_url, e
                         );
+                        std::process::exit(2);
                     }
                 }
             }
@@ -1265,10 +1268,10 @@ fn local_cache_search_messages(
                 rows.collect::<rusqlite::Result<Vec<_>>>()
             })
         };
-        if let Ok(hits) = fts_res {
-            if !hits.is_empty() {
-                return Ok(hits);
-            }
+        if let Ok(hits) = fts_res
+            && !hits.is_empty()
+        {
+            return Ok(hits);
         }
     }
 

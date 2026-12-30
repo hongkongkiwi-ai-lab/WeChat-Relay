@@ -701,7 +701,17 @@
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
   const params = new URLSearchParams(window.location.search);
-  let relayBase = (params.get("relay") || localStorage.getItem("wechat_relay_url") || window.location.origin).replace(/\/+$/, "");
+  const rawRelayParam = params.get("relay");
+  let safeRelayParam = null;
+  if (rawRelayParam) {
+    try {
+      const parsed = new URL(rawRelayParam, window.location.origin);
+      if (parsed.origin === window.location.origin) {
+        safeRelayParam = parsed.origin + parsed.pathname.replace(/\/+$/, "");
+      }
+    } catch (_) {}
+  }
+  let relayBase = (safeRelayParam || localStorage.getItem("wechat_relay_url") || window.location.origin).replace(/\/+$/, "");
   let token = params.get("token") || localStorage.getItem("wechat_relay_token") || "";
   let notifyEnabled = localStorage.getItem("wechat_relay_notify") === "1";
   let soundEnabled = localStorage.getItem("wechat_relay_sound") !== "0";
@@ -871,7 +881,7 @@
       if (token && !u.searchParams.has("token")) u.searchParams.set("token", token);
       return u.toString();
     }
-    const u = new URL(`${relayBase}/api/v1/media`);
+    const u = new URL(`${relayBase}/api/v1/media/file`);
     u.searchParams.set("path", pathOrUrl);
     if (token) u.searchParams.set("token", token);
     return u.toString();
@@ -1989,7 +1999,7 @@
     }
     elInfoDrawer.classList.add("open");
   }
-  document.getElementById("btn-info-close").onclick = () => elInfoDrawer.classList.remove("open");
+  document.getElementById("btn-close-info").onclick = () => elInfoDrawer.classList.remove("open");
   elInfoDrawer.onclick = (e) => {
     if (e.target === elInfoDrawer) elInfoDrawer.classList.remove("open");
   };
